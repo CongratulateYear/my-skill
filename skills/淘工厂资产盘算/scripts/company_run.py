@@ -346,7 +346,7 @@ def delivery_summary(journal, folder, main_workbook=None):
     completed = journal.get('stage') == 'complete'
     # Unknown historical evidence must never become an all-matched conclusion.
     match_complete = matching_status == 'complete_match' and review_rows == 0
-    if erp.get('skipped') in ('confirmed_zero', 'no_order_id'):
+    if erp.get('skipped') in ('confirmed_zero', 'no_order_id', 'taogongchang_selected'):
         match_complete = erp.get('skipped') == 'confirmed_zero'
     conclusion = ('流程未完成，需要处理后续跑' if not completed else
                   '流程完成，匹配完整' if match_complete else '流程完成，存在待核查')
@@ -358,11 +358,14 @@ def delivery_summary(journal, folder, main_workbook=None):
             'no_order_id': '核对处罚来源及主订单编号；保留原值，不猜填',
             'erp_missing': '核对ERP历史订单及查询范围；不得自动扩大范围或重建任务',
             'ambiguous': '核对订单商品对应关系；不自动任选商品',
+            'tgc_missing': '核对淘工厂订单及商品字段；保留原值',
+            'draft_missing': '核对处罚内容中的产品ID及商品管理记录；保留原值',
+            'conflicting_fields': '原表商品与淘工厂结果不一致；保留原值',
             'invalid_fields': '核对ERP商品字段；不以空值覆盖原值',
         },
         'review_focus': {
             'review_rows': review_rows,
-            'reason_counts': matching_counts('reason_counts', ('no_order_id','erp_missing','ambiguous','invalid_fields')),
+            'reason_counts': matching_counts('reason_counts', ('no_order_id','erp_missing','ambiguous','invalid_fields','tgc_missing','draft_missing','conflicting_fields')),
             'missing_unique_order_count': (len(set(erp['missing_ids']))
                 if isinstance(erp.get('missing_ids'), list)
                 and all(isinstance(item, str) for item in erp['missing_ids']) else None),
@@ -376,6 +379,7 @@ def delivery_summary(journal, folder, main_workbook=None):
         'mode': identity.get('mode'), 'main_workbook': None if export_only else (str(main_workbook) if main_workbook else None),
         'source_directory': str(folder),
         'modules': {'total': len(MODULES), 'counts': counts, 'basis': 'receipt'},
+        **({'fine_product_lookup': journal['tgc_product_lookup']} if 'tgc_product_lookup' in journal else {}),
         'punishment_matching': {
             'status': erp.get('matching_status', 'unknown'), 'skipped': erp.get('skipped'),
             'total_rows': row_total(('matched',) + review_keys), 'review_rows': row_total(review_keys),
@@ -462,6 +466,7 @@ def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve):
 def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress):
     identity = {'company': args.company_name, 'module': args.module,
                 'erp_expect_company': getattr(args, 'erp_expect_company', None),
+                'fine_product_source': getattr(args, 'fine_product_source', 'taogongchang'),
                 'dates': {key: getattr(args, key) for key in
                           ('order_pay_start','order_pay_end','write_off_start','write_off_end')},
                 'mode': args.mode, 'merge_command': merge_cmd}
@@ -539,7 +544,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                     or receipt.get('dates') != identity['dates']):
                 raise ValueError('本次发布凭证身份不符')
             journal['receipt'] = receipt
-            journal['hashes'] = receipt['files']
+            journal['hashes'] = dict(receipt['files'])
             journal['stage'] = 'exported'; save(journal_path, journal)
         progress.set_stage('artifact_verification')
         receipt = journal['receipt']
@@ -555,12 +560,12 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             if Path(name).name != name:
                 raise ValueError('运行记录含不安全文件名')
             # Only an interrupted ERP may legitimately have changed product cells.
-            if journal['stage'] == 'erp_running' and name in fine_names:
+            if journal['stage'] in ('erp_running', 'tgc_product_lookup_running') and name in fine_names:
                 continue
             if not (folder/name).is_file() or digest(folder/name) != sha:
                 raise ValueError('已完成阶段文件已被外部更改：' + name)
         validation = load_module(Path(__file__).with_name('inventory_validation.py'), 'inventory_validation')
-        if journal['stage'] in ('exported', 'erp_running'):
+        if journal['stage'] in ('exported', 'erp_running', 'tgc_product_lookup_running', 'tgc_lookup_done'):
             result = receipt.get('results', {}).get('punishment-data', {})
             # Missing/skip is not evidence of successful export.
             if result.get('status') == 'completed':
@@ -570,108 +575,160 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 jst_script = resolve('淘工厂聚水潭','taogongchang-jushuitan','jushuitan.py')
                 matcher = load_module(jst_script.with_name('jst_match.py'), 'chain_match')
                 ids = progress.call('fine_verification', matcher.extract_order_ids, fine)
-                if ids:
+                enrichment_mode = getattr(args, 'fine_product_source', 'taogongchang')
+                draft_ids = []
+                if journal['stage'] != 'tgc_lookup_done' and enrichment_mode == 'taogongchang':
+                    lookup = load_module(Path(__file__).with_name('fine_product_lookup.py'), 'fine_product_lookup')
+                    draft_ids = progress.call('fine_verification', lookup.extract_draft_ids, fine, matcher)
+                if journal['stage'] == 'tgc_lookup_done':
+                    pass  # Preserve the previously recorded match report on resume.
+                elif enrichment_mode == 'taogongchang' or ids:
                     if 'fine_snapshot' not in journal:
                         journal['fine_snapshot'] = validation.snapshot_fine(fine)
-                    validation.validate_fine(fine, journal['fine_snapshot'])
-                    journal['stage'] = 'erp_running'; save(journal_path, journal)
-                    command = [sys.executable, str(jst_script), '--shop-name', args.company_name,
-                               '--fine-file', str(fine), '--trigger', 'fine-export',
-                               '--result-file', str(erp_result), '--transport', args.erp_transport,
-                               '--browser', args.erp_browser]
-                    if getattr(args, 'erp_expect_company', None):
-                        command += ['--expect-company', args.erp_expect_company]
-                    if args.erp_bridge_url:
-                        command += ['--bridge-url', args.erp_bridge_url]
-                    erp_runtime = runtime_for(fine.parent/'聚水潭订单'/(args.company_name+'_聚水潭订单'))
-                    erp_state = erp_runtime/'export.state.json'
-                    if erp_state.exists():
-                        command.append('--resume')
-                    report = None
-                    if erp_result.exists():
-                        candidate = json.loads(erp_result.read_text(encoding='utf-8'))
-                        proof = candidate.get('receipt', {})
-                        if (proof.get('shop') == args.company_name and proof.get('fine') == str(fine.resolve())
-                                and proof.get('order_ids') == ids
-                                and proof.get('fine_before_sha256') == receipt['files'][fine.name]
-                                and proof.get('fine_after_sha256') == digest(fine)
-                                and valid_erp_outputs(candidate)): 
-                            report = candidate
-                    if report is None:
-                        if digest(fine) != receipt['files'][fine.name]:
-                            raise ValueError('罚款商品字段已变化但无有效ERP完成凭证；请核实外部备份后恢复原罚款再 --resume，不猜测中断改动')
-                        # Offline plan first; browser recovery belongs to the actual agent.
-                        prepare = command[:]
-                        result_index = prepare.index('--result-file')
-                        del prepare[result_index:result_index+2]
-                        rc = progress.call('erp_prepare', run, prepare + ['--prepare-only','--fine-export-succeeded'])
-                        if rc:
-                            return rc
-                        offline_resume = False
-                        if args.resume and '--resume' in command:
-                            exporter = load_module(jst_script.with_name('jst_export.py'), 'company_erp_preflight')
-                            try:
-                                offline_resume = exporter.can_resume_offline(erp_state, ids, erp_runtime/'orders')
-                            except exporter.ExportError as exc:
-                                diagnostic = exporter.export_error_diagnostic(exc)
-                                print(json.dumps({'ok':False, 'error_code':diagnostic['code'],
-                                    'export_recovery':diagnostic['recovery'],
-                                    'error_details':diagnostic['details']}, ensure_ascii=False), flush=True)
-                                return 2
-                        if not offline_resume:
-                            session_command = [sys.executable,str(jst_script.with_name('jst_session.py')),
-                                '--transport',args.erp_transport,'--browser',args.erp_browser,'--wait','1']
-                            if getattr(args,'erp_expect_company',None):
-                                session_command += ['--expect-company',args.erp_expect_company]
-                            if args.erp_bridge_url:
-                                session_command += ['--bridge-url',args.erp_bridge_url]
-                            rc, readiness = progress.call('erp_session', gate, session_command)
-                            if rc or readiness.get('ok') is not True:
-                                progress.handoff = record_handoff(journal, journal_path, 'erp', readiness)
-                                return rc or 3
-                            journal.pop('recovery', None)
-                            save(journal_path, journal)
-                        if getattr(args, 'erp_scope_approval_file', None):
-                            command += ['--scope-approval-file', str(args.erp_scope_approval_file)]
-                        rc = progress.call('erp', run, command)
-                        if rc:
-                            recovery = erp_failure_recovery(erp_result, erp_state,
-                                jst_script.with_name('jst_scope_approval.py'), ids)
-                            recovered = resume_proven_partner(recovery, command,
-                                consent=getattr(args, 'erp_proven_partner_consent', False),
-                                explicit_approval=getattr(args, 'erp_scope_approval_file', None),
-                                run=run, progress=progress)
-                            if recovered is not None:
-                                rc = recovered
+                    journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
+                    if enrichment_mode == 'taogongchang':
+                        expected_fine_sha = receipt['files'][fine.name]
+                        backup_file = state_root/'fine-originals'/(
+                            Path(fine.name).stem + '-' + expected_fine_sha + Path(fine.name).suffix)
+                        is_known_enrichment = (
+                            journal['stage'] == 'tgc_product_lookup_running' and
+                            backup_file.is_file() and digest(backup_file) == expected_fine_sha and
+                            bool(journal.get('fine_validation', {}).get('ok')) and
+                            journal.get('fine_snapshot') is not None and
+                            validation.validate_fine(fine, journal['fine_snapshot']).get('ok') is True)
+                        if digest(fine) != expected_fine_sha and not is_known_enrichment:
+                            raise ValueError('罚款已变化但无有效回填凭证；核实并恢复原文件后 --resume')
+                        if is_known_enrichment:
+                            journal['tgc_product_lookup'] = {
+                                'status':'completed','recovered_from_validated_file':True,
+                                'source':'taogongchang','updated_cells':None,'review_rows':None}
+                            journal['hashes'][fine.name] = digest(fine)
+                            journal['erp'] = {'skipped':'taogongchang_selected','execution_status':'skipped',
+                                              'matching_status':'needs_review'}
+                            journal['stage'] = 'tgc_lookup_done'
+                            save(journal_path,journal)
+                        else:
+                            if ids or draft_ids:
+                                tgc_session_path = resolve('淘工厂登录', 'taogongchang-login', 'tmall_session.py')
+                                tgc_session = load_module(tgc_session_path, 'fine_lookup_tgc_session')
+                                built = tgc_session.build_session(args.transport, args.browser)
+                                if not tgc_session.check_session(built['headers'], built['session']):
+                                    raise ValueError('淘工厂商品查询会话未通过服务端验证')
+                                journal['stage'] = 'tgc_product_lookup_running'; save(journal_path, journal)
+                                payloads = progress.call('fine_verification', lookup.fetch_pages, built['session'], ids, built['headers']) if ids else []
+                                products = lookup.map_order_products(ids, payloads)
+                                drafts = progress.call('fine_verification', lookup.fetch_draft_products, built['session'], draft_ids, built['headers']) if draft_ids else {}
+                            else:
+                                products, drafts = {}, {}
+                            result = lookup.enrich_workbook(fine, products, matcher, state_root/'fine-originals', drafts)
+                            journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
+                            journal['tgc_product_lookup'] = {'status':'completed','updated_cells':result['updated_cells'],
+                                'review_rows':result['review_rows'], 'source':'taogongchang'}
+                            journal['hashes'][fine.name] = digest(fine)
+                            journal['erp'] = {'skipped':'taogongchang_selected', 'execution_status':'skipped',
+                                'matching_status':'needs_review' if result['review_rows'] else 'complete_match',
+                                'matching': {k:result[k] for k in ('sheet','report','counts','reason_counts','review_amount','review_amount_known_rows','review_amount_unknown_rows') if k in result}}
+                            journal['stage'] = 'tgc_lookup_done'; save(journal_path, journal)
+                    elif enrichment_mode == 'jushuitan':
+                        ids = progress.call('fine_verification', matcher.extract_order_ids, fine)
+                        journal['stage'] = 'erp_running'; save(journal_path, journal)
+                        command = [sys.executable, str(jst_script), '--shop-name', args.company_name,
+                                   '--fine-file', str(fine), '--trigger', 'fine-export',
+                                   '--result-file', str(erp_result), '--transport', args.erp_transport,
+                                   '--browser', args.erp_browser]
+                        if getattr(args, 'erp_expect_company', None):
+                            command += ['--expect-company', args.erp_expect_company]
+                        if args.erp_bridge_url:
+                            command += ['--bridge-url', args.erp_bridge_url]
+                        erp_runtime = runtime_for(fine.parent/'聚水潭订单'/(args.company_name+'_聚水潭订单'))
+                        erp_state = erp_runtime/'export.state.json'
+                        if erp_state.exists():
+                            command.append('--resume')
+                        report = None
+                        if erp_result.exists():
+                            candidate = json.loads(erp_result.read_text(encoding='utf-8'))
+                            proof = candidate.get('receipt', {})
+                            if (proof.get('shop') == args.company_name and proof.get('fine') == str(fine.resolve())
+                                    and proof.get('order_ids') == ids
+                                    and proof.get('fine_before_sha256') == receipt['files'][fine.name]
+                                    and proof.get('fine_after_sha256') == digest(fine)
+                                    and valid_erp_outputs(candidate)): 
+                                report = candidate
+                        if report is None:
+                            if digest(fine) != receipt['files'][fine.name]:
+                                raise ValueError('罚款商品字段已变化但无有效回填凭证；恢复原文件并 --resume')
+                            # Offline plan first; browser recovery belongs to the actual agent.
+                            prepare = command[:]
+                            result_index = prepare.index('--result-file')
+                            del prepare[result_index:result_index+2]
+                            rc = progress.call('erp_prepare', run, prepare + ['--prepare-only','--fine-export-succeeded'])
                             if rc:
-                                # Re-read exact current result after the bounded attempt.
+                                return rc
+                            offline_resume = False
+                            if args.resume and '--resume' in command:
+                                exporter = load_module(jst_script.with_name('jst_export.py'), 'company_erp_preflight')
+                                try:
+                                    offline_resume = exporter.can_resume_offline(erp_state, ids, erp_runtime/'orders')
+                                except exporter.ExportError as exc:
+                                    diagnostic = exporter.export_error_diagnostic(exc)
+                                    print(json.dumps({'ok':False, 'error_code':diagnostic['code'],
+                                        'export_recovery':diagnostic['recovery'],
+                                        'error_details':diagnostic['details']}, ensure_ascii=False), flush=True)
+                                    return 2
+                            if not offline_resume:
+                                session_command = [sys.executable,str(jst_script.with_name('jst_session.py')),
+                                    '--transport',args.erp_transport,'--browser',args.erp_browser,'--wait','1']
+                                if getattr(args,'erp_expect_company',None):
+                                    session_command += ['--expect-company',args.erp_expect_company]
+                                if args.erp_bridge_url:
+                                    session_command += ['--bridge-url',args.erp_bridge_url]
+                                rc, readiness = progress.call('erp_session', gate, session_command)
+                                if rc or readiness.get('ok') is not True:
+                                    progress.handoff = record_handoff(journal, journal_path, 'erp', readiness)
+                                    return rc or 3
+                                journal.pop('recovery', None)
+                                save(journal_path, journal)
+                            if getattr(args, 'erp_scope_approval_file', None):
+                                command += ['--scope-approval-file', str(args.erp_scope_approval_file)]
+                            rc = progress.call('erp', run, command)
+                            if rc:
                                 recovery = erp_failure_recovery(erp_result, erp_state,
                                     jst_script.with_name('jst_scope_approval.py'), ids)
-                                diagnostic = {}
-                                if erp_result.exists():
-                                    diagnostic = json.loads(erp_result.read_text(encoding='utf-8'))
-                                if diagnostic.get('error_code') == 'scope_approval_required':
-                                    progress.handoff = record_handoff(journal, journal_path, 'erp', diagnostic)
-                                print(json.dumps({'company': args.company_name,
-                                    'stage': 'erp_recovery_required', 'recovery': recovery},
-                                    ensure_ascii=False), flush=True)
-                                print('账单完成，ERP匹配未完成；同一命令 --resume，不重导账单', file=sys.stderr)
-                                return rc
-                        report = json.loads(erp_result.read_text(encoding='utf-8'))
-                    proof = report.get('receipt', {})
-                    if (proof.get('shop') != args.company_name or proof.get('fine') != str(fine.resolve())
-                            or proof.get('order_ids') != ids
-                            or proof.get('fine_after_sha256') != digest(fine)
-                            or proof.get('fine_before_sha256') != receipt['files'][fine.name]
-                            or not valid_erp_outputs(report)):
-                        raise ValueError('ERP结果凭证与本次文件不符；不进入合并')
-                    journal['erp_outputs'] = proof['outputs_sha256']
-                    journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
-                    # Whitelist report fields; never persist network envelopes/URLs.
-                    journal['erp'] = {key: report[key] for key in
-                                      ('ok','complete','execution_status','matching_status','review_summary','missing_ids','matching') if key in report}
-                    journal['hashes'][fine.name] = digest(fine)
-                else:
+                                recovered = resume_proven_partner(recovery, command,
+                                    consent=getattr(args, 'erp_proven_partner_consent', False),
+                                    explicit_approval=getattr(args, 'erp_scope_approval_file', None),
+                                    run=run, progress=progress)
+                                if recovered is not None:
+                                    rc = recovered
+                                if rc:
+                                    # Re-read exact current result after the bounded attempt.
+                                    recovery = erp_failure_recovery(erp_result, erp_state,
+                                        jst_script.with_name('jst_scope_approval.py'), ids)
+                                    diagnostic = {}
+                                    if erp_result.exists():
+                                        diagnostic = json.loads(erp_result.read_text(encoding='utf-8'))
+                                    if diagnostic.get('error_code') == 'scope_approval_required':
+                                        progress.handoff = record_handoff(journal, journal_path, 'erp', diagnostic)
+                                    print(json.dumps({'company': args.company_name,
+                                        'stage': 'erp_recovery_required', 'recovery': recovery},
+                                        ensure_ascii=False), flush=True)
+                                    print('账单完成，ERP匹配未完成；同一命令 --resume，不重导账单', file=sys.stderr)
+                                    return rc
+                            report = json.loads(erp_result.read_text(encoding='utf-8'))
+                        proof = report.get('receipt', {})
+                        if (proof.get('shop') != args.company_name or proof.get('fine') != str(fine.resolve())
+                                or proof.get('order_ids') != ids
+                                or proof.get('fine_after_sha256') != digest(fine)
+                                or proof.get('fine_before_sha256') != receipt['files'][fine.name]
+                                or not valid_erp_outputs(report)):
+                            raise ValueError('ERP结果凭证与本次文件不符；不进入合并')
+                        journal['erp_outputs'] = proof['outputs_sha256']
+                        journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
+                        # Whitelist report fields; never persist network envelopes/URLs.
+                        journal['erp'] = {key: report[key] for key in
+                                          ('ok','complete','execution_status','matching_status','review_summary','missing_ids','matching') if key in report}
+                        journal['hashes'][fine.name] = digest(fine)
+                elif enrichment_mode == 'jushuitan':
                     journal['erp'] = {'skipped': 'no_order_id','execution_status':'skipped','matching_status':'not_applicable'}
             elif result.get('status') == 'zero':
                 journal['erp'] = {'skipped': 'confirmed_zero','execution_status':'skipped','matching_status':'not_applicable'}

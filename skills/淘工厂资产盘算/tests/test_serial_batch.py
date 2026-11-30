@@ -23,6 +23,19 @@ class SerialTests(unittest.TestCase):
         self.batch = self.root / 'batch'
         self.calls = []; self.gates = []; self.readiness = {}; self.erp = False
         self.interrupt = False
+        self.signed_in = True
+        self.switch_probes = []
+        self.switch_scope = False
+        @contextlib.contextmanager
+        def probe(browser, transport, *, signed_out):
+            self.switch_probes.append(signed_out)
+            self.switch_scope = not signed_out and self.signed_in is True
+            try:
+                yield self.signed_in is (not signed_out)
+            finally:
+                self.switch_scope = False
+        mock = patch.object(b, 'probe', side_effect=probe)
+        mock.start(); self.addCleanup(mock.stop)
         def runtime(path):
             import hashlib
             return self.root / 'runtime' / hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest()
@@ -52,10 +65,13 @@ class SerialTests(unittest.TestCase):
         if '--dry-run' in argv:
             return 0
         company = argv[argv.index('--company-name') + 1]
+        if company != 'A' and (company, 'export') not in self.calls:
+            self.assertTrue(self.switch_scope)
         a = SimpleNamespace(company_name=company, module='all', canonical_module='all',
             order_pay_start='2026-09-01', order_pay_end='2026-09-01',
             write_off_start='2026-09-01', write_off_end='2026-09-01', mode='export',
-            resume='--resume' in argv, erp_transport='playwright', erp_browser='auto', erp_bridge_url=None)
+            resume='--resume' in argv, fine_product_source='jushuitan', transport='auto', browser='auto',
+            erp_transport='playwright', erp_browser='auto', erp_bridge_url=None, erp_expect_company=None)
         folder = self.batch / (company + '_2026-09-01_2026-09-01')
         def gate(command):
             service = 'erp' if 'jst_session.py' in str(command) else 'tgc'
@@ -97,20 +113,39 @@ class SerialTests(unittest.TestCase):
         self.text = stdout.getvalue()
         return rc, json.loads(self.text.splitlines()[-1])['summary']
 
-    def test_first_done_next_wrong_company_then_explicit_resume(self):
-        self.readiness[('B', 'tgc')] = {'reason': 'wrong-company', 'raw': 'password=SECRET'}
+    def switch_account(self, argv=None):
+        self.signed_in = False
+        rc, summary = self.execute((argv or self.argv(True)) + ['--record-logout'])
+        self.assertEqual(rc, 3)
+        self.assertEqual(summary['recovery']['reason'], 'switch_logout_verified')
+        self.signed_in = True
+
+    def test_old_session_cannot_start_next_company(self):
         rc, summary = self.execute()
         self.assertEqual(rc, 3)
-        self.assertEqual(summary['execution_status'], 'awaiting_agent')
+        self.assertEqual(summary['next_company'], 'B')
+        self.assertEqual(summary['remaining_companies'], ['B'])
+        self.assertEqual(summary['recovery']['reason'], 'planned_company_switch')
         self.assertEqual(self.calls, [('A', 'export')])
-        self.assertNotIn('SECRET', self.text)
-        # External agent event: browser repair is simulated; Python never calls it.
-        self.readiness.clear()
+        self.assertEqual(self.execute(self.argv(True))[1]['recovery']['reason'], 'switch_logout_required')
+        for state in (True, None):
+            self.signed_in = state
+            rc, summary = self.execute(self.argv(True) + ['--record-logout'])
+            self.assertEqual(rc, 3)
+            self.assertEqual(summary['recovery']['reason'], 'switch_logout_unverified')
+        self.assertEqual(self.calls, [('A', 'export')])
+        self.assertNotIn(('B', 'tgc'), self.gates)
+        self.switch_account()
+        self.signed_in = False
+        self.assertEqual(self.execute(self.argv(True))[1]['recovery']['reason'], 'switch_login_unverified')
+        self.assertEqual(self.calls, [('A', 'export')])
+        self.signed_in = True
         rc, summary = self.execute(self.argv(True))
         self.assertEqual(rc, 0)
         self.assertEqual(summary['execution_status'], 'completed')
         self.assertEqual(self.calls, [('A', 'export'), ('B', 'export')])
         self.assertEqual(self.gates.count(('A', 'tgc')), 1)
+        self.assertEqual(self.gates.count(('B', 'tgc')), 1)
 
     def test_export_done_erp_expired_resume_no_reexport_and_review_continues(self):
         self.erp = True
@@ -119,6 +154,11 @@ class SerialTests(unittest.TestCase):
         self.assertEqual(summary['execution_status'], 'awaiting_agent')
         self.assertEqual(self.calls, [('A', 'export')])
         self.readiness.clear()
+        rc, summary = self.execute(self.argv(True))
+        self.assertEqual(rc, 3)
+        self.assertEqual(summary['next_company'], 'B')
+        self.assertEqual(self.calls, [('A', 'export'), ('A', 'erp')])
+        self.switch_account()
         rc, summary = self.execute(self.argv(True))
         self.assertEqual(rc, 0)
         self.assertEqual(self.calls, [('A', 'export'), ('A', 'erp'), ('B', 'export'), ('B', 'erp')])
@@ -152,11 +192,18 @@ class SerialTests(unittest.TestCase):
                 self.execute(argv)
         self.assertEqual(self.calls, [('A', 'export')])
         rc, summary = self.execute(self.argv(True))
+        self.assertEqual(rc, 3)
+        self.assertEqual(summary['next_company'], 'B')
+        self.assertEqual(self.calls[-1], ('A', 'export'))
+        self.switch_account()
+        rc, summary = self.execute(self.argv(True))
         self.assertEqual(rc, 0)
         self.assertEqual(self.calls[-1], ('B', 'export'))
 
     def test_completed_verification_is_read_only_and_tamper_stops_next(self):
-        self.assertEqual(self.execute()[0], 0)
+        self.assertEqual(self.execute()[0], 3)
+        self.switch_account()
+        self.assertEqual(self.execute(self.argv(True))[0], 0)
         path = b.company_paths('A', b.binding(*b.parse(self.argv())))[1]
         before = path.read_bytes(), path.stat().st_mtime_ns
         self.assertEqual(self.execute(self.argv(True))[0], 0)
@@ -167,6 +214,44 @@ class SerialTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '外部更改'):
             self.execute(self.argv(True))
         self.assertEqual(self.calls, [('A', 'export'), ('B', 'export')])
+
+    def test_three_companies_handoff_only_after_new_completion(self):
+        argv = self.argv()
+        argv.insert(argv.index('--batch-folder'), 'C')
+        for expected_current, expected_next, remaining in (('A', 'B', ['B', 'C']), ('B', 'C', ['C'])):
+            rc, summary = self.execute(argv)
+            self.assertEqual(rc, 3)
+            self.assertEqual(summary['current_company'], expected_current)
+            self.assertEqual(summary['next_company'], expected_next)
+            self.assertEqual(summary['recovery']['target_company'], expected_next)
+            self.assertEqual(summary['remaining_companies'], remaining)
+            self.assertNotIn((expected_next, 'tgc'), self.gates)
+            if '--resume' not in argv:
+                argv.append('--resume')
+            self.switch_account(argv)
+        self.assertEqual(self.execute(argv)[0], 0)
+        calls, gates = list(self.calls), list(self.gates)
+        self.assertEqual(self.execute(argv)[0], 0)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(self.gates, gates)
+        self.assertEqual(self.calls, [('A', 'export'), ('B', 'export'), ('C', 'export')])
+
+    def test_recovery_flags_apply_only_to_first_unresolved_company(self):
+        self.assertEqual(self.execute()[0], 3)
+        self.switch_account()
+        recorded = []
+        def company_main(argv):
+            if '--dry-run' not in argv:
+                recorded.append(list(argv))
+            return self.company_main(argv)
+        argv = self.argv(True) + ['--recover-hosting-task-id', '123', '--recover-hosting-legacy-mtime',
+                                  '--erp-scope-approval-file', str(self.root / 'approval.json')]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(b.execute(argv, company_main), 0)
+        self.assertEqual([args[1] for args in recorded], ['A', 'B'])
+        for flag in (*b.RECOVERY, '--recover-hosting-legacy-mtime'):
+            self.assertNotIn(flag, recorded[0])
+            self.assertIn(flag, recorded[1])
 
     def test_empty_business_directory_cannot_adopt_old_internal_journal(self):
         bound = b.binding(*b.parse(self.argv()))

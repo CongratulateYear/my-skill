@@ -19,6 +19,30 @@ class DeliveryTests(unittest.TestCase):
             w=load_workbook(out);self.assertEqual(w['公司汇总']['A1'].value,'=1+2')
             self.assertEqual(w['待核查']['C2'].data_type,'s');self.assertEqual(w['待核查']['F2'].value,8.5);w.close()
             self.assertEqual(original,main.read_bytes());self.assertEqual(fbytes,fine.read_bytes())
+    def test_review_classifies_amount_without_inferring_from_missing_values(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fine = root/'fine.xlsx'
+            w = Workbook(); s = w.active; s.title = '处罚数据'
+            s.append(['主订单编号', '处罚金额'])
+            amounts = [0, '0.00', '1,200.50', -2, None, '=0', '0,0', True, '#VALUE!']
+            for i, amount in enumerate(amounts, 1):
+                s.append([str(i), amount])
+            w.save(fine); w.close()
+            result = {'reason_counts': {'no_order_id': len(amounts)},
+                      'report': [{'row': i, 'reason_code': 'no_order_id'}
+                                 for i in range(2, len(amounts)+2)]}
+            w = Workbook()
+            d._append_review(w, {'matching': result}, fine)
+            s = w['待核查']
+            self.assertEqual([c.value for c in s['G']],
+                             ['金额分类', '零元处罚（无扣款）', '零元处罚（无扣款）',
+                              '涉及扣款（按处罚金额）', '负数金额（待核对）'] + ['金额未确认']*5)
+            self.assertEqual(s.auto_filter.ref, 'A1:G10')
+            self.assertIsNone(s['F7'].value)
+            self.assertIsNone(s['F10'].value)
+            w.close()
+
     def test_lean_delivery_skips_audit_and_keeps_review_coverage(self):
         from unittest.mock import patch
         import shutil

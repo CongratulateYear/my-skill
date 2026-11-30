@@ -278,7 +278,7 @@ def main(argv=None) -> int:
             return 2
 
     p = argparse.ArgumentParser(description="淘工厂资产盘算：登录闸门 → 导出 → 合并（单公司）",
-        epilog="多公司统一入口：用 --companies 公司A 公司B 替代 --company-name，必须固定 --batch-folder；同输入 --resume 严格串行续跑。多公司不接收凭据、fetch或账号输入。")
+        epilog="多公司统一入口：用 --companies 公司A 公司B 替代 --company-name，必须固定 --batch-folder；多公司换号时先以原命令加 --resume --record-logout 验证已退出，再登录下一家并以 --resume 续跑。多公司不接收凭据、fetch或账号输入。")
     p.add_argument("--company-name", required=True, help="公司/店铺名称，取用户消息原文")
     p.add_argument("--mode", choices=["full", "export"], default="full",
                    help="full=导出+合并（淘工厂资产盘算）；export=仅导出（淘工厂资产盘算导出）")
@@ -293,12 +293,12 @@ def main(argv=None) -> int:
     p.add_argument("--export-root", type=Path, default=EXPORT_ROOT_DEFAULT,
                    help="淘工厂导出输出根目录（默认 ~/Downloads/淘工厂导出）")
     p.add_argument("--fetch-file", type=Path,
-                   help="用户贴的 queryBillDetail fetch；跳过本机闸门，导出内核仍校验该会话公司")
+                   help="用户贴的 queryBillDetail fetch；跳过本机闸门，导出内核仍验证该会话登录态")
     p.add_argument("--login-wait", type=float, default=10.0,
                    help="登录闸门等待 cookie 落库的秒数（默认 10）")
-    p.add_argument("--expect-account", help="仅用户明确要求核对特定账号时提供；不得自动填登录手机号")
+    p.add_argument("--expect-account", help="兼容保留参数（已忽略；不对比登录公司或手机号）")
     p.add_argument("--strict-account", action="store_true",
-                   help="显式严格账号核对；公司匹配也阻断可比账号不符，须同时给 --expect-account")
+                   help="兼容保留参数（已忽略；不对比登录公司或手机号）")
     p.add_argument("--resume", action="store_true", help="从同一输出路径对应的内部运行状态续跑")
     p.add_argument('--recover-hosting-task-id', help='仅经用户授权的原Hosting任务编号；只核验证据后关联，不创建任务')
     p.add_argument('--recover-hosting-legacy-mtime', action='store_true', help='显式允许旧状态使用mtime时间证据；仅与编号及resume一起使用')
@@ -312,6 +312,8 @@ def main(argv=None) -> int:
     p.add_argument("--erp-expect-company", help="用户明确指定的ERP公司，不从淘工厂简称推断")
     p.add_argument("--erp-browser", default="auto")
     p.add_argument("--erp-bridge-url", help="旧桥已停用；不接受自定义桥地址")
+    p.add_argument('--fine-product-source', choices=['taogongchang','jushuitan'], default='taogongchang',
+                   help='罚款商品信息来源：默认淘工厂；仅明确指定jushuitan才使用聚水潭')
     p.add_argument('--heartbeat-interval', type=float, default=60.0,
                    help='stderr安全进度心跳间隔秒数，须为有限正数（默认60；阶段切换立即报告）')
     p.add_argument('--erp-scope-approval-file', type=Path,
@@ -372,19 +374,15 @@ def main(argv=None) -> int:
     module = str(args.module).strip()
     is_all_module = module.lower() in ALL_MODULE_WORDS or module in ALL_MODULE_WORDS
 
-    # 1) 登录闸门：先确认当前浏览器登录的正是目标公司（ensure_login 自带
-    #    cookie 库 → 浏览器桥回退；失败时其 JSON 里的 action 指引会原样转达）
+    # 1) 登录闸门：只验证当前会话登录态（不对比登录公司名称或手机号；
+    #    ensure_login 自带 cookie/playwright，失败时按两种情况恢复）
     transport_args = ["--browser", args.browser, "--transport", args.transport]
     if args.bridge_url:
         transport_args += ["--bridge-url", args.bridge_url]
     gate_cmd = None
     if args.fetch_file is None:
-        gate_cmd = [sys.executable, ensure_login, "--expect-company", args.company_name,
+        gate_cmd = [sys.executable, ensure_login,
                     "--wait", str(max(args.login_wait, 0.0)), *transport_args]
-        if args.expect_account:
-            gate_cmd += ["--expect-account", args.expect_account]
-        if args.strict_account:
-            gate_cmd.append("--strict-account")
 
     # 2) 导出
     export_cmd = [

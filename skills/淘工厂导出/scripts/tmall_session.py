@@ -107,7 +107,7 @@ class BridgeSessionError(SessionError):
 # SQLite file open exclusively while the browser runs, Chrome does not.
 WINDOWS_COOKIE_LOCK_HINT = (
     "（Windows 上 cookie 数据库可能被锁定；保持当前浏览器和 profile 不变，"
-    "按本 skill 固定路线新建自己的 Magpie 标签页，已登录直接桥接，未登录才填表；"
+    "按本 skill 固定路线新建自己的 Magpie 标签页；若已有登录态，先退出再登录本轮目标账号；"
     "read 本 skill 的 scripts/bridge_agent.js 源码并 evaluate 直接执行）"
 )
 
@@ -271,7 +271,7 @@ def _decrypt(encrypted: bytes, key: bytes, host: str) -> str:
         raise SessionError(
             "该浏览器的 cookie 使用 v20 应用绑定加密（App-Bound Encryption），本工具无法解密；"
             "按本 skill 固定恢复路线走浏览器桥（--transport bridge）：新建自己的 Magpie 标签页，"
-            "已登录直接桥接，未登录才填表；read 本 skill 的 scripts/bridge_agent.js 源码并 evaluate "
+            "存在登录态时先退出再登录本轮目标账号，未登录直接登录本轮目标账号；read 本 skill 的 scripts/bridge_agent.js 源码并 evaluate "
             "直接执行，不更改浏览器加密设置、不换 profile。" + (WINDOWS_COOKIE_LOCK_HINT if IS_WINDOWS else "")
         )
     return encrypted.decode("utf-8", "replace")

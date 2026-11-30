@@ -265,6 +265,7 @@ class ProgressTests(unittest.TestCase):
                     return SimpleNamespace(snapshot_fine=lambda _: {},validate_fine=lambda *a: {})
                 return SimpleNamespace(extract_order_ids=lambda _: ['123'])
             with patch.object(tgc_runtime,'runtime_for',return_value=state), patch.object(c,'load_module',side_effect=loader), contextlib.redirect_stderr(io.StringIO()):
+                args.fine_product_source='jushuitan'
                 self.assertEqual(c.execute(args,folder,['export'],None,runner,lambda _: (0,{'ok':True}),None,lambda *a:root/'jushuitan.py'),2)
                 args.erp_scope_approval_file = root/'approval.json'
                 with self.assertRaises(ValueError):

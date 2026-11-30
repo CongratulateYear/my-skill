@@ -204,7 +204,7 @@ def parse_args() -> argparse.Namespace:
         "--skip-module", choices=list(MODULES), action="append", default=[],
         help="跳过已确认完成的模块，可重复；用于旧运行结果的手工续跑",
     )
-    p.add_argument("--expect-company", help="目标公司原文；导出门面必传。独立旧调用省略时不提供公司身份保证")
+    p.add_argument("--expect-company", help="兼容保留参数（已忽略；不对比已登录公司名称或手机号）")
     p.add_argument("--resume", action="store_true", help="读取无凭据状态文件并跳过其中已完成的模块")
     p.add_argument("--state-file", type=Path, help="续跑状态文件；默认与盘算输出同目录同前缀")
     p.add_argument(
@@ -392,18 +392,10 @@ def load_browser_headers(
 
 
 def validate_company(expected: str | None, headers: dict[str, str], session: Any) -> None:
-    """Check the exact execution transport; never substitute a phone identity."""
-    if expected is None:  # Legacy standalone downloader without a target identity.
-        return
+    """Verify session login state without comparing logged-in company name or phone."""
     import tmall_session
-    try:
-        identity = tmall_session.fetch_company(headers, session)
-    except Exception as exc:
-        raise ValueError("company-unknown：无法确认目标公司") from exc
-    if not identity.get("ok") or not str(identity.get("company") or "").strip():
-        raise ValueError("company-unknown：无法确认目标公司")
-    if not tmall_session.company_matches(expected, identity["company"]):
-        raise ValueError("wrong-company：当前会话不属于目标公司")
+    if not tmall_session.check_session(headers, session):
+        raise ValueError("expired：天猫登录态已失效")
 
 
 def publication_result(result: dict[str, Any]) -> dict[str, Any]:

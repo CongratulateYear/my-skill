@@ -18,8 +18,8 @@ class AdapterEvidenceTests(unittest.TestCase):
         client = object.__new__(p.MCPClient)
         client._client_name = 'memory-session-SECRET'
         client.timeout = 120
-        for answer, expected in [({'closed': 1}, 'closed'), ({'closed': 0}, 'not-owned'),
-                                 ({'closed': 2, 'url': 'SECRET'}, 'failed')]:
+        for answer, expected in [({'closed': 1, 'matched': 1}, 'closed'), ({'closed': 0, 'matched': 0}, 'not-owned'),
+                                 ({'closed': 2, 'matched': 2, 'url': 'SECRET'}, 'failed')]:
             client.run_code = Mock(return_value=answer)
             client.close_connection_page()
             self.assertEqual(client.cleanup_status, expected)

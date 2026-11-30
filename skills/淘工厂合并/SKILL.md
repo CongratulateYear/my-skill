@@ -27,8 +27,8 @@ description: 把多个淘工厂 Excel 合并成一个盘算式工作簿（xlsx�
 
 ## 身份与公司边界
 
-- 纯本地合并不读取登录手机号、`erpMobile` 或 cookie，不新增账号约束。公司名称仍取用户原文，用于公司目录定位、命名及店铺列；不得从手机号反推公司，不混读其他公司。
-- 若转入登录/重新导出，身份以公司名称为准，必须校验目标公司；同公司多个登录手机号不因 `erpMobile` 不同阻断。不要自动将登录手机号传成 `--expect-account`；只有用户明确要求才启用 `--expect-account <指定账号> --strict-account`。
+- 纯本地合并不读取登录手机号或 cookie，不新增账号约束。公司名称仍取用户原文，用于公司目录定位、命名及店铺列；不得从手机号反推公司，不混读其他公司。
+- 若转入登录/重新导出，按「淘工厂登录」「淘工厂导出」处理：未登录直接登录本轮账号，存在任何登录信息则先退出再登录本轮账号；不对比已登录公司的名称或手机号。
 - 身份策略不影响合并识别、汇总、公式和模板；输出目录遵循下方同级并列规则。
 
 ## 执行命令
@@ -77,7 +77,7 @@ python3 "$SKILL_DIR/scripts/merge_excel.py" \
 - 启动脚本用可用的 `python3`/`python`；实际盘算构建会依次探测可导入 openpyxl 的解释器：`CODEX_SPREADSHEET_PYTHON`（可为路径或 PATH 命令）、`sys.executable`、PATH 的 `python`/`python3`、当前用户 Windows DSH/Codex runtime 与兼容 Codex 缓存 runtime、macOS `/tmp/aivenv/bin/python`、`~/.local/bin/python3.12`/`python3.13`。不安装依赖、不联网；无可用解释器时明确报错。保留虚拟环境 python 路径、不解引用符号链接，避免丢失 openpyxl 环境。
 - `pan_suan_builder.py` 与 `assets/盘算模板.xlsx` 优先从本 skill 的 `scripts/`、`assets/` 成对读取，与技能中文/英文目录名无关；仅内置资源不完整时，按当前技能的父目录动态查找同级 `asset-inventory` 或 `资产盘算` 的完整资源对。不固定 Windows 用户/盘符，不安装其他技能。子进程统一以 UTF-8 编码通信（Windows GBK 控制台下也不会崩）。
 
-身份字段说明：`erpMobile` 仅为 ERP 绑定信息，不代表当前实际登录手机号；公司名称才是默认身份判据。
+说明：纯本地合并，不核验登录手机号或公司登录态；公司名称仅用于定位目录与填充店铺列。
 
 ## 会话说明
 

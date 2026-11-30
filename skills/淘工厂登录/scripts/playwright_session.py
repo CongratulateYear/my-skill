@@ -92,7 +92,7 @@ class MCPClient:
         self._messages = queue.Queue()
         self._production = command is None
         self._client_name = 'memory-session-' + uuid.uuid4().hex
-        # command is an injection seam for offline synthetic tests, not a CLI option.
+        self._token_configured = False
         if command is None:
             node = shutil.which("node")
             npx = shutil.which("npx.cmd" if sys.platform == "win32" else "npx")
@@ -125,6 +125,7 @@ class MCPClient:
                 if any(c.isspace() for c in token):
                     raise MCPError("Extension credential format invalid.")
                 env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = token
+                self._token_configured = True
         try:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env)
@@ -222,30 +223,13 @@ class MCPClient:
         raise MCPError("MCP code result format unsupported; no response contents were logged.")
 
     def close_connection_page(self):
-        """Close only this client's nonce-owned extension connect page, never a browser."""
-        code = """async (page) => {
-          const expected = CLIENT_NAME;
-          let closed = 0;
-          for (const candidate of [page]) {
-            let u, owner, relay;
-            try {
-              u = new URL(candidate.url());
-              if (u.protocol !== 'chrome-extension:' ||
-                  u.hostname !== 'mmlmfjhmonkocbjadbfplnigmagldckm' ||
-                  u.pathname !== '/connect.html' ||
-                  u.searchParams.get('protocolVersion') !== '2') continue;
-              owner = JSON.parse(u.searchParams.get('client') || 'null');
-              if (!owner || owner.name !== expected) continue;
-              relay = new URL(u.searchParams.get('mcpRelayUrl') || '');
-              if (relay.protocol !== 'ws:' ||
-                  !['[::1]', '127.0.0.1', 'localhost'].includes(relay.hostname) ||
-                  !/^\\/extension\\/[a-zA-Z0-9-]+$/.test(relay.pathname)) continue;
-            } catch { continue; }
-            await candidate.close();
-            closed++;
-          }
-          return {closed};
-        }""".replace('CLIENT_NAME', json.dumps(self._client_name))
+        """Close a uniquely proven Page of this client, never the browser."""
+        client_name = getattr(self, '_client_name', None)
+        if not isinstance(client_name, str):
+            self.cleanup_status = 'not-owned'
+            _observe_cleanup(self.cleanup_status)
+            return False
+        code = _connection_code(client_name, _CLOSE_CONNECTION_JS)
         # Cleanup is best-effort and bounded independently of acquisition.
         lock = getattr(self, '_lock', threading.RLock())
         with lock:
@@ -254,8 +238,9 @@ class MCPClient:
             try:
                 result = self.run_code(code)
                 count = result.get('closed') if isinstance(result, dict) else None
-                status = ('closed' if type(count) is int and count == 1 else
-                          'not-owned' if type(count) is int and count == 0 else 'failed')
+                matched = result.get('matched') if isinstance(result, dict) else None
+                status = ('closed' if type(count) is int and count == 1 and matched == 1 else
+                          'not-owned' if type(count) is int and count == 0 and matched == 0 else 'failed')
             except (MCPDisconnected, ConnectionError, EOFError, BrokenPipeError):
                 # Closing the owned tab can sever the transport before its ACK.
                 # This is evidence of disconnect, NOT proof the tab was closed.
@@ -293,14 +278,99 @@ class MCPClient:
         self.close()
 
 
+# browser_run_code_unsafe evaluates each call in a fresh Node VM. The actual
+# Playwright BrowserContext and Page objects cross calls; keep ownership there,
+# not in a page DOM, URL list, tab index, or a VM-scoped global.
+_CONNECTION_JS = r"""
+  const context = page.context();
+  const key = Symbol.for('tgc-connect-page:' + expected);
+  const isOwnedURL = (value) => {
+    try {
+      const u = new URL(value);
+      if (u.protocol !== 'chrome-extension:' || u.hostname !== 'mmlmfjhmonkocbjadbfplnigmagldckm' ||
+          u.pathname !== '/connect.html' || u.searchParams.get('protocolVersion') !== '2') return false;
+      const owner = JSON.parse(u.searchParams.get('client') || 'null');
+      const relay = new URL(u.searchParams.get('mcpRelayUrl') || '');
+      return owner?.name === expected && relay.protocol === 'ws:' &&
+        ['[::1]', '127.0.0.1', 'localhost'].includes(relay.hostname) &&
+        /^\/extension\/[a-zA-Z0-9-]+$/.test(relay.pathname);
+    } catch { return false; }
+  };
+"""
+_TRACK_CONNECTION_JS = """
+  try {
+    const pages = context.pages();
+    const matches = pages.filter(candidate => isOwnedURL(candidate.url()));
+    if (matches.length > 1) {
+      context[key] = {ambiguous: true};
+    } else if (matches.length === 1) {
+      const candidate = matches[0];
+      const proof = {candidate, valid: true, initialBlank: false, onNavigation: null};
+      proof.onNavigation = (frame) => {
+        if (frame !== candidate.mainFrame()) return;
+        const url = frame.url();
+        if (url !== 'about:blank' && !isOwnedURL(url)) proof.valid = false;
+      };
+      candidate.on('framenavigated', proof.onNavigation);
+      context[key] = proof;
+    } else if (allowInitialBlank && pages.length === 1 && pages[0] === page && pages[0].url() === 'about:blank') {
+      // With extension token auto-connect, connect.js skips tab picking and the
+      // extension updates connect.html to about:blank before didInitialize() fires.
+      const candidate = pages[0];
+      const proof = {candidate, valid: true, initialBlank: true, onNavigation: null};
+      proof.onNavigation = (frame) => {
+        if (frame !== candidate.mainFrame()) return;
+        if (frame.url() !== 'about:blank') proof.valid = false;
+      };
+      candidate.on('framenavigated', proof.onNavigation);
+      context[key] = proof;
+    }
+  } catch { /* optional tracking must not prevent cookie acquisition */ }
+"""
+_CLOSE_CONNECTION_JS = """
+  const proof = context[key];
+  delete context[key];
+  if (proof && !proof.ambiguous) proof.candidate.off('framenavigated', proof.onNavigation);
+  const pages = context.pages();
+  // If we witnessed a page, never substitute another Page, even if its URL
+  // now matches. An ambiguous set is not sufficient ownership evidence.
+  const exact = pages.filter(candidate => isOwnedURL(candidate.url()));
+  if (proof?.ambiguous) return {closed: 0, matched: Math.max(2, exact.length)};
+  const matches = proof
+    ? pages.filter(candidate => candidate === proof.candidate && proof.valid &&
+        (proof.initialBlank
+          ? (candidate.url() === 'about:blank' && pages.length === 1 && exact.length === 0)
+          : (candidate.url() === 'about:blank' || isOwnedURL(candidate.url()))))
+    : exact;
+  if (matches.length !== 1 || exact.some(candidate => candidate !== matches[0]))
+    return {closed: 0, matched: Math.max(matches.length, exact.length)};
+  const candidate = matches[0];
+  const url = candidate.url();
+  if (!(isOwnedURL(url) || (proof && url === 'about:blank')))
+    return {closed: 0, matched: 1};
+  try { await candidate.close(); return {closed: 1, matched: 1}; }
+  catch { return {closed: 0, matched: 1}; }
+"""
+
+
+def _connection_code(client_name, body, *, allow_initial_blank=False):
+    return ("async (page) => { const expected = " + json.dumps(client_name) +
+            "; const allowInitialBlank = " + ("true" if allow_initial_blank else "false") +
+            ";\n" + _CONNECTION_JS + body + "\n}")
+
+
 def _acquire_direct(urls: list[str], browser="auto", *, client=None):
     browser_channel(browser)
     if not urls or any(urlparse(u).scheme != "https" or not urlparse(u).hostname for u in urls):
         raise MCPError("Cookie acquisition requires explicit HTTPS target URLs.")
-    code = "async (page) => ({cookies: await page.context().cookies(" + json.dumps(urls) + "), userAgent: await page.evaluate(() => navigator.userAgent)})"
     if client is None:
         with MCPClient(browser) as own:
             return _acquire_direct(urls, browser, client=own)
+    cookie_code = "async (page) => ({cookies: await page.context().cookies(" + json.dumps(urls) + "), userAgent: await page.evaluate(() => navigator.userAgent)})"
+    client_name = getattr(client, '_client_name', None)
+    allow_initial_blank = getattr(client, '_token_configured', False) is True
+    code = (_connection_code(client_name, _TRACK_CONNECTION_JS +
+        f"return await ({cookie_code})(page);", allow_initial_blank=allow_initial_blank) if isinstance(client_name, str) else cookie_code)
     try:
         result = client.run_code(code)
         if not isinstance(result, dict) or not isinstance(result.get("cookies"), list) or not isinstance(result.get("userAgent"), str):
@@ -423,6 +493,13 @@ def _remote(payload):
     if not result.get("ok"):
         raise MCPError("Execution memory session unavailable or expired; restart scope after recovery.")
     return _validate_payload(result["payload"])
+
+
+def read_tmall_logout_snapshot(browser="auto"):
+    """Fresh probe only. A signed-out browser may legitimately have no cookies."""
+    payload = _acquire_direct(TMALL_URLS, browser)
+    cookie_jar(payload['cookies'])
+    return payload
 
 
 def acquire_cookies(urls: list[str], browser="auto", *, client=None, source="playwright"):

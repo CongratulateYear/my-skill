@@ -24,7 +24,8 @@ class RuntimeTests(unittest.TestCase):
         return SimpleNamespace(company_name='测试', module='all', canonical_module='all',
             order_pay_start='2026-09-01', order_pay_end='2026-09-30',
             write_off_start='2026-09-01', write_off_end='2026-10-31',
-            mode='export', resume=resume)
+            mode='export', resume=resume, fine_product_source='taogongchang', transport='auto', browser='auto',
+            erp_transport='auto', erp_browser='auto', erp_bridge_url=None, erp_expect_company=None)
 
     def test_clean_delivery_and_completed_resume(self):
         with tempfile.TemporaryDirectory() as td:
@@ -76,16 +77,138 @@ class RuntimeTests(unittest.TestCase):
             rc,state=module.run_gate(['offline-session'])
         self.assertEqual(rc,0);self.assertTrue(state['ok'])
 
+    def test_default_tgc_enrichment_and_resume_do_not_call_erp(self):
+        from openpyxl import Workbook, load_workbook
+        import io
+        import fine_product_lookup as lookup
+        with tempfile.TemporaryDirectory() as td:
+            folder, state = Path(td)/'business', Path(td)/'internal'
+            fine = folder/'处罚数据.xlsx'
+            fresh = Path(td)/'fresh'; fresh.mkdir()
+            args = self.args()
+            calls = []
+            def run(command):
+                if command[0] != 'export':
+                    return 0
+                calls.append('export')
+                destination = fresh if args.fine_product_source == 'jushuitan' else folder
+                fine = destination/'处罚数据.xlsx'
+                destination.mkdir(parents=True, exist_ok=True)
+                wb = Workbook(); ws = wb.active; ws.title = '处罚数据'
+                ws.append(['主订单编号','商品id','商品标题','处罚金额','处罚内容'])
+                ws.append(['123',None,None,10]); ws.append([None,'789',None,2000,'因产品：660571570285784550抽检不通过']); wb.save(fine); wb.close()
+                receipt = {'run_id':command[command.index('--run-id')+1], 'company':'测试',
+                    'folder':str(destination.resolve()), 'dates':{k:getattr(args,k) for k in
+                    ('order_pay_start','order_pay_end','write_off_start','write_off_end')},
+                    'files':{fine.name:c.digest(fine)}, 'results':{'punishment-data':{'status':'completed'}}}
+                Path(command[command.index('--result-file')+1]).write_text(json.dumps(receipt),encoding='utf-8')
+                return 0
+            class Response(io.BytesIO):
+                status = 200
+                def geturl(self):
+                    return self.url
+            def open_order(request, timeout):
+                if request.get_method() == 'POST':
+                    body=json.loads(request.data)
+                    if request.full_url == lookup.GLOBAL_COUNT_URL:
+                        calls.append('global_count')
+                        payload={'success':True,'data':{'onlineStatusCount':0,'offlineStatusCount':1,
+                            'auditingStatusCount':0,'rejectStatusCount':0,'draftStatusCount':0,'invalidStatusCount':0}}
+                    elif request.full_url == lookup.DRAFT_URL:
+                        calls.append('draft')
+                        self.assertEqual(body['globalQueryParam']['searchContent'], '660571570285784550')
+                        self.assertEqual(body['scene'], 'DOWNSHELF')
+                        payload = {'success':True,'data':{'dataList':[{'productId':660571570285784550,
+                            'productTitle':'补充标题','channelItemList':[{'itemId':789},{'itemId':790}]}],
+                            'paginator':{'page':1,'itemsPerPage':10,'items':1}}}
+                else:
+                    calls.append('lookup')
+                    payload = {'data':[{'tradeId':'123','auctionId':'456','auctionTitle':'商品'}]}
+                response = Response(json.dumps(payload).encode())
+                response.url = request.full_url
+                response.geturl = lambda: response.url
+                return response
+            opener = SimpleNamespace(open=open_order)
+            def loader(path, name):
+                if name == 'fine_lookup_tgc_session':
+                    return SimpleNamespace(build_session=lambda *a:{'headers':{},'session':opener},
+                        check_session=lambda *a:True, fetch_company=lambda *a:{'ok':True,'company':'测试'},
+                        company_matches=lambda expected, actual:expected == actual)
+                return original_loader(path, name)
+            def resolve(chinese, english, script):
+                return Path(c.__file__).parents[2]/chinese/'scripts'/script
+            original_loader = c.load_module
+            with patch.object(tgc_runtime,'runtime_for',return_value=state), patch.object(c,'load_module',side_effect=loader):
+                for resume in (False, True):
+                    args.resume = resume
+                    self.assertEqual(c.execute(args,folder,['export'],None,run,None,None,resolve),0)
+            self.assertEqual(calls,['export','lookup','global_count','draft'])
+            wb = load_workbook(fine)
+            self.assertEqual(tuple(cell.value for cell in wb.active[2]), ('123','456','商品',10,None))
+            self.assertEqual(wb.active['B3'].value, '789')
+            self.assertEqual(wb.active['C3'].value, '补充标题')
+            wb.close()
+            tgc_journal = json.loads((state/'.company-run.json').read_text(encoding='utf-8'))
+            self.assertNotEqual(tgc_journal['receipt']['files'][fine.name], tgc_journal['hashes'][fine.name])
+            self.assertEqual(tgc_journal['tgc_product_lookup']['updated_cells'],3)
+
+    def test_tgc_enrichment_populates_review_amount_in_summary_including_all_no_order_id(self):
+        from openpyxl import Workbook
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as td:
+            folder, state = Path(td)/'business', Path(td)/'internal'
+            args = self.args()
+            def run(command):
+                folder.mkdir(parents=True, exist_ok=True)
+                fine = folder/'处罚数据.xlsx'
+                wb = Workbook(); ws = wb.active; ws.title = '处罚数据'
+                ws.append(['主订单号', '商品id', '商品标题', '处罚金额', '处罚内容'])
+                ws.append([None, '111', '零元商品A', 0, '其他违规'])
+                ws.append([None, '222', '零元商品B', 0, '其他违规'])
+                wb.save(fine); wb.close()
+                receipt = {'run_id':command[command.index('--run-id')+1], 'company':'测试',
+                    'folder':str(folder.resolve()), 'dates':{k:getattr(args,k) for k in
+                    ('order_pay_start','order_pay_end','write_off_start','write_off_end')},
+                    'files':{fine.name:c.digest(fine)}, 'results':{'punishment-data':{'status':'completed'}}}
+                Path(command[command.index('--result-file')+1]).write_text(json.dumps(receipt), encoding='utf-8')
+                return 0
+            def loader(path, name):
+                if name == 'fine_lookup_tgc_session':
+                    self.fail('no session/network required when order and draft IDs are empty')
+                return original_loader(path, name)
+            def resolve(chinese, english, script):
+                return Path(c.__file__).parents[2]/chinese/'scripts'/script
+            original_loader = c.load_module
+            stdout = io.StringIO()
+            with patch.object(tgc_runtime, 'runtime_for', return_value=state), \
+                 patch.object(c, 'load_module', side_effect=loader), \
+                 contextlib.redirect_stdout(stdout):
+                for resume in (False, True):
+                    args.resume = resume
+                    self.assertEqual(c.execute(args, folder, ['export'], None, run, None, None, resolve), 0)
+            summaries = [json.loads(line)['summary'] for line in stdout.getvalue().splitlines()]
+            self.assertEqual(summaries[0], summaries[1])
+            s = summaries[0]
+            self.assertEqual(s['review_focus']['review_rows'], 2)
+            self.assertEqual(s['review_focus']['reason_counts']['no_order_id'], 2)
+            self.assertEqual(s['review_focus']['amount'], '0')
+            self.assertEqual(s['review_focus']['amount_known_rows'], 2)
+            self.assertEqual(s['review_focus']['amount_unknown_rows'], 0)
+            self.assertEqual(s['punishment_matching']['review_amount'], '0')
+            self.assertEqual(s['punishment_matching']['review_amount_known_rows'], 2)
+            self.assertEqual(s['punishment_matching']['review_amount_unknown_rows'], 0)
+
     def test_erp_readiness_failure_never_starts_export_or_reexports(self):
         with tempfile.TemporaryDirectory() as td:
             folder=Path(td)/'business'; state=Path(td)/'internal'; calls=[]; sessions=[]
-            args=self.args();args.erp_transport='bridge';args.erp_browser='auto';args.erp_bridge_url='http://127.0.0.1:8901'
+            args=self.args();args.erp_transport='bridge';args.erp_browser='auto';args.erp_bridge_url='http://127.0.0.1:8901';args.fine_product_source='jushuitan'
             def run(command):
                 calls.append(command)
                 if '--prepare-only' in command:
                     self.assertNotIn('--result-file',command)
                     return 0
-                self.assertEqual(command[0],'export')
+                if command[0] != 'export':
+                    return 0
                 fine=folder/'处罚数据.xlsx';fine.write_bytes(b'offline')
                 receipt={'run_id':command[command.index('--run-id')+1],'company':'测试','folder':str(folder.resolve()),
                     'dates':{k:getattr(args,k) for k in ('order_pay_start','order_pay_end','write_off_start','write_off_end')},
@@ -94,6 +217,7 @@ class RuntimeTests(unittest.TestCase):
             original=c.load_module
             def loader(path,name):
                 if name=='inventory_validation':return SimpleNamespace(snapshot_fine=lambda _: {},validate_fine=lambda *a: {})
+                if name=='fine_lookup_tgc_session':return SimpleNamespace(build_session=lambda *a:{'headers':{},'session':None},check_session=lambda *a:True,fetch_company=lambda *a:{'ok':True,'company':'测试'},company_matches=lambda *a:True)
                 if name=='chain_match':return SimpleNamespace(extract_order_ids=lambda _: ['123'])
                 return original(path,name)
             def gate(command):

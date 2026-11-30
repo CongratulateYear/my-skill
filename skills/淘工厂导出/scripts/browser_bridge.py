@@ -53,11 +53,15 @@ class BridgeAgentMissing(BridgeError):
 
 
 AGENT_HINT = (
-    "页面代理未就绪：用 magpie-browser 的 evaluate，在已登录的 "
-    "tgc.tmall.com 标签里执行 scripts/bridge_agent.js 的内容"
-    "（读文件原文整段贴进去，返回 \"bridge agent started\" 即成功）。"
-    "没有该标签就 tab_new 打开 https://tgcwork.tmall.com/login 登录后再注入；"
-    "不要新开浏览器实例。"
+    "页面代理未就绪，不等于未登录。固定恢复路线：用 magpie-browser 在当前已打开的浏览器中 "
+    "tab_new 新建自己的 Magpie 标签页，不复用用户、其他 agent 或旧标签，不新开浏览器或 profile。"
+    "打开 https://tgc.tmall.com/ds/page/supplier/home，先判断是否登录：未登录直接登录本轮目标账号；"
+    "若存在任何登录信息/已登录（无论当前公司为何），先真实退出再登录本轮目标账号，不对比公司名称或手机号。"
+    "同一次恢复继续操作自己新建的同一标签页，不必每步再开。"
+    "read 本 skill 的 scripts/bridge_agent.js 完整源码，在自己 tgc.tmall.com 页面用 evaluate "
+    "直接执行，不插入 script src；导航或换号后重新注入。"
+    "agent started 仅表示注入，不代表成功；重跑 ensure_login.py，"
+    "以服务端登录态验证通过且退出码 0 为成功标准。凭据不落盘、不回显，验证码人工完成。"
 )
 
 

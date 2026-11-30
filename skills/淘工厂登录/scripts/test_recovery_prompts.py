@@ -17,38 +17,51 @@ import tmall_session
 
 class RecoveryPromptTests(unittest.TestCase):
     def test_recovery_actions_use_fixed_route(self):
-        for reason in ("no-cookie", "no-session", "expired", "wrong-account", "wrong-company"):
+        for reason in ("no-cookie", "no-session", "expired"):
             with self.subTest(reason=reason):
                 text = ensure_login.ACTION[reason]
-                for word in ("tab_new", "自己的 Magpie", "已登录则不要退出", "确认未登录",
-                             "Playwright Extension", "服务端公司验证", "验证码", "不回显"):
+                for word in ("tab_new", "自己的 Magpie", "Playwright Extension", "不对比已登录公司的名称或手机号"):
                     self.assertIn(word, text)
-                for stale in ("两条路任选", "asset-inventory", "复用同一标签", "<script src="):
-                    self.assertNotIn(stale, text)
-                self.assertIn("同一次恢复", text)
+                self.assertNotIn("wrong-account", text)
+                self.assertNotIn("服务端公司验证", text)
+                self.assertNotIn("--expect-company", text)
+
+    def test_ensure_login_ignores_company_and_account_and_skips_fetch_company(self):
+        built = {"headers": {"cookie": "tracknick=other-hint", "x-xsrf-token": "xsrf"},
+                 "session": None, "transport": "playwright"}
+        with patch.object(tmall_session, "build_session", return_value=built), \
+             patch.object(tmall_session, "check_session", return_value=True), \
+             patch.object(tmall_session, "fetch_company", side_effect=AssertionError("must not query accountInfo")):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                code = ensure_login.main(["--expect-account", "13800000000", "--expect-company", "目标公司"])
+        self.assertEqual(code, 0)
+        result = json.loads(output.getvalue())
+        self.assertTrue(result["loggedIn"])
+        self.assertEqual(result["reason"], "logged-in")
+        self.assertNotIn("company", result)
+        self.assertNotIn("erpMobile", result)
 
     def test_no_session_is_not_logged_out(self):
         self.assertIn("no-session 不等于未登录", ensure_login.ACTION["no-session"])
 
-    def test_company_unknown_never_approves_visual_check(self):
-        self.assertIn("不能宣告", ensure_login.ACTION["company-unknown"])
-        self.assertIn("页面公司名不能代替服务端验证", ensure_login.ACTION["company-unknown"])
-
-    def test_logout_authorization_has_planned_and_unexpected_boundaries(self):
-        for reason in ("wrong-account", "wrong-company"):
-            for word in ("计划内切换无需再问", "经用户确认", "刚完成的上一家公司", "不扩展为ERP换号授权"):
-                self.assertIn(word, ensure_login.ACTION[reason])
-
-    def test_form_guidance_preserves_autofill_and_waits(self):
-        for word in ("补账号后再次检查密码是否有值", "保留自动填充", "只询问一次", "无新输入不重复催问",
-                     "不得把含凭据历史恢复到临时文件"):
+    def test_form_guidance_uses_two_login_cases_without_company_or_phone_check(self):
+        for word in ("页面未登录（无公司登录），直接登录用户本轮给定账号",
+                     "页面存在任何登录信息/已登录（无论当前是什么公司），先在自己的页真实退出，再登录用户本轮给定账号",
+                     "不对比已登录公司的名称或手机号"):
             self.assertIn(word, ensure_login.RECOVERY_ROUTE)
+        for word in ("用户本轮给定凭据", "保留自动填充", "先 click 聚焦再 type", "掩码位数未截断", "验证码由用户人工完成"):
+            self.assertIn(word, ensure_login.RECOVERY_ROUTE)
+        self.assertNotIn("--expect-company", ensure_login.RECOVERY_ROUTE)
+        self.assertNotIn("erpMobile", ensure_login.RECOVERY_ROUTE)
 
     def test_bridge_prompt_uses_owned_tab_and_source(self):
         text = browser_bridge.AGENT_HINT
-        for word in ("不等于未登录", "tab_new", "read", "evaluate", "服务端公司验证", "不复用用户"):
+        for word in ("不等于未登录", "tab_new", "read", "evaluate", "服务端登录态验证", "不复用用户",
+                     "存在任何登录信息/已登录", "先真实退出再登录"):
             self.assertIn(word, text)
         self.assertNotIn("即成功", text)
+        self.assertNotIn("--expect-company", text)
 
     def test_cookie_unavailable_does_not_assert_logged_out(self):
         with patch.object(tmall_session, "cookie_files", return_value=[]):
@@ -71,22 +84,6 @@ class RecoveryPromptTests(unittest.TestCase):
         self.assertFalse(state["loggedIn"])
         self.assertEqual(state["reason"], "no-session")
         self.assertEqual(state["action"], ensure_login.ACTION["no-session"])
-
-    def run_gate(self, company):
-        state = {"loggedIn": True, "reason": "logged-in", "detail": "", "accountHint": "synthetic",
-                 "erpMobile": "", "company": company, "companyDetail": "", "action": "ok"}
-        output = io.StringIO()
-        with patch.object(ensure_login, "probe", return_value=state), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-            code = ensure_login.main(["--expect-company", "目标公司"])
-        return code, json.loads(output.getvalue())
-
-    def test_server_company_gate_preserved(self):
-        for company, code, reason in (("目标公司有限公司", 0, "logged-in"),
-                                      ("别家公司", 3, "wrong-company"), ("", 3, "company-unknown")):
-            with self.subTest(company=company):
-                actual_code, state = self.run_gate(company)
-                self.assertEqual(actual_code, code)
-                self.assertEqual(state["reason"], reason)
 
     def test_scope_recovery_explicit(self):
         self.assertIn("新的内存 scope", ensure_login.RECOVERY_ROUTE)
