@@ -89,7 +89,7 @@ def is_completed(company, bound):
 def handoff(results, companies, index, reason, action):
     target = companies[index]
     print(json.dumps({'summary': {'execution_status': 'awaiting_agent',
-        'companies': results, 'current_company': companies[index - 1],
+        'companies': results, 'current_company': companies[index - 1] if index else None,
         'remaining_companies': companies[index:], 'next_company': target,
         'recovery': {'service': 'taogongchang', 'reason': reason,
             'target_company': target, 'execution_status': 'awaiting_agent',
@@ -145,8 +145,8 @@ def execute(argv, company_main):
             save(manifest, bound)
         checkpoint = root / 'serial-switch.json'
         results = []
-        # Completed journals pass through the same ordered validation path, but
-        # only newly completed work can request an account-switch handoff.
+        # Every unresolved company, including the first, gets a clean-session
+        # checkpoint before its export pipeline can start.
         for index, company in enumerate(companies):
             completed = is_completed(company, bound)
             current = [x for x in options if x != '--record-logout']
@@ -159,10 +159,15 @@ def execute(argv, company_main):
             capture = io.StringIO()
             try:
                 with contextlib.ExitStack() as stack:
-                    if index and not completed:
-                        predecessor = json.loads(company_paths(companies[index - 1], bound)[1].read_text(encoding='utf-8'))
-                        expected = {'version': 1, 'target': company, 'previous_run': predecessor['run_id'],
+                    if not completed:
+                        predecessor = (json.loads(company_paths(companies[index - 1], bound)[1].read_text(encoding='utf-8'))
+                                       if index else None)
+                        expected = {'version': 1, 'target': company,
+                                    'previous_run': predecessor['run_id'] if predecessor else None,
                                     'browser': browser, 'transport': transport, 'phase': 'signed_out'}
+                        checkpoint_state = json.loads(checkpoint.read_text(encoding='utf-8')) if checkpoint.is_file() else {}
+                        needs_clean_login = (checkpoint_state.get('target') != company or
+                                              checkpoint_state.get('phase') not in {'consumed', 'company_started'})
                         if record_logout:
                             with probe(browser, transport, signed_out=True) as verified:
                                 if not verified:
@@ -171,15 +176,14 @@ def execute(argv, company_main):
                                 save(checkpoint, expected)
                             return handoff(results, companies, index, 'switch_logout_verified',
                                            'login_target_company_then_resume')
-                        if not checkpoint.is_file() or json.loads(checkpoint.read_text(encoding='utf-8')) != expected:
-                            return handoff(results, companies, index, 'switch_logout_required',
-                                           'logout_then_resume_with_record_logout_before_signing_in')
-                        if not stack.enter_context(probe(browser, transport, signed_out=False)):
-                            return handoff(results, companies, index, 'switch_login_unverified',
-                                           'login_target_company_then_resume')
-                        save(checkpoint, {**expected, 'phase': 'consumed'})
-                    elif record_logout and not completed:
-                        raise ValueError('record logout requires a previous completed company')
+                        if needs_clean_login:
+                            if not checkpoint.is_file() or checkpoint_state != expected:
+                                return handoff(results, companies, index, 'switch_logout_required',
+                                               'inspect_own_magpie_tab_logout_if_signed_in_then_resume_with_record_logout')
+                            if not stack.enter_context(probe(browser, transport, signed_out=False)):
+                                return handoff(results, companies, index, 'switch_login_unverified',
+                                               'login_target_company_then_resume')
+                            save(checkpoint, {**expected, 'phase': 'company_started'})
                     with contextlib.redirect_stdout(capture):
                         rc = company_main(['--company-name', company, *current])
             except (KeyboardInterrupt, SystemExit):
@@ -203,7 +207,7 @@ def execute(argv, company_main):
                 return rc or 2
             if not completed and index + 1 < len(companies):
                 return handoff(results, companies, index + 1, 'planned_company_switch',
-                               'logout_then_resume_with_record_logout_before_signing_in')
+                               'inspect_own_magpie_tab_logout_if_signed_in_then_resume_with_record_logout')
         if record_logout:
             raise ValueError('no pending company switch')
         print(json.dumps({'summary': {'execution_status': 'completed', 'companies': results}}, ensure_ascii=False))

@@ -78,8 +78,9 @@ def rebuild_legacy_helpers(wb):
     for r, key in enumerate(union, 1):
         wb['id汇总'].cell(r, 3, key).data_type = 's'
     # Actual-size diagnostic ranges: retain all checks, including duplicate-ID checks.
+    # Match any existing end row ($55, $50000, or previously narrowed --accumulate bounds).
     diagnostic = wb['数据检查']
-    pattern = re.compile(r"('?)([^'!,()=]+)\1!\$([A-Z]+)\$2:\$([A-Z]+)\$50000")
+    pattern = re.compile(r"('?)([^'!,()=]+)\1!\$([A-Z]+)\$2:\$([A-Z]+)\$(\d+)")
     for row in diagnostic:
         for cell in row:
             if cell.data_type != 'f':

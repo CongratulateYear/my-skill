@@ -278,7 +278,7 @@ def main(argv=None) -> int:
             return 2
 
     p = argparse.ArgumentParser(description="淘工厂资产盘算：登录闸门 → 导出 → 合并（单公司）",
-        epilog="多公司统一入口：用 --companies 公司A 公司B 替代 --company-name，必须固定 --batch-folder；多公司换号时先以原命令加 --resume --record-logout 验证已退出，再登录下一家并以 --resume 续跑。多公司不接收凭据、fetch或账号输入。")
+        epilog="多公司统一入口：用 --companies 公司A 公司B 替代 --company-name，必须固定 --batch-folder；多公司每次启动未开始的公司（含首家与换号）均先以原命令加 --resume --record-logout 验证已退出，再登录目标公司并以 --resume 续跑。多公司不接收凭据、fetch或账号输入。")
     p.add_argument("--company-name", required=True, help="公司/店铺名称，取用户消息原文")
     p.add_argument("--mode", choices=["full", "export"], default="full",
                    help="full=导出+合并（淘工厂资产盘算）；export=仅导出（淘工厂资产盘算导出）")

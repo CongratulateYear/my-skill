@@ -12,7 +12,7 @@
 
 | 场景 | 验收条件 |
 |---|---|
-| 前一公司刚完成且有剩余公司 | 仅此时返回退出码3和 `planned_company_switch`，明确 `next_company`；agent在自己的Magpie标签页切换到目标公司后，原始多公司命令只追加 `--resume`；下一公司仍经服务端登录态门禁后才导出 |
+| 首家待启动或前一公司刚完成且有剩余公司 | 返回退出码3和 `switch_logout_required` / `planned_company_switch`，明确 `next_company`；agent在自己的Magpie标签页确认未登录或真实退出旧会话后，先执行原多公司命令加 `--resume --record-logout` 取得 `switch_logout_verified`，再直接登录目标账号并仅追加 `--resume` 继续；每家未完成公司仍经服务端登录态门禁后才导出 |
 | 前一公司完成、下一公司仍是旧会话 | 新公司不导出；输出agent恢复交接；不回退/重复前一公司业务 |
 | 导出完成后ERP会话失效 | 原导出凭证复用；恢复只继续ERP及后续，不重导、不重复创建任务 |
 | 用户验证码/凭据缺失 | awaiting_user，原公司停留，不启动下一家；同等待事项不重复催问 |

@@ -27,6 +27,7 @@ from typing import Any, Iterable
 try:
     from openpyxl import load_workbook
     from openpyxl.comments import Comment
+    from openpyxl.formatting.formatting import ConditionalFormattingList
     from openpyxl.formatting.rule import CellIsRule, FormulaRule
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.styles.cell_style import StyleArray
@@ -115,6 +116,8 @@ SUMMARY_TOTAL_SHEET_HEADERS = (
 )
 
 SUMMARY_TOTAL_LABEL = "总计"
+DEFAULT_SUMMARY_TARGET_ROWS = 5000
+EXCEL_MAX_ROW = 1_048_576
 
 NAVY = "1F4E78"
 BLUE = "5B9BD5"
@@ -354,6 +357,8 @@ def write_sheet_values(ws, rows: list[list[Any]], *, apply_data_borders: bool = 
     imported row.  Fonts, fills, alignment, number formats and all other
     presentation properties remain untouched.
     """
+    if len(rows) + 1 > EXCEL_MAX_ROW:
+        raise ValueError(f"{ws.title} 写入行数（{len(rows) + 1}）超过 Excel 最大行数限制（{EXCEL_MAX_ROW}）")
     clear_sheet_data(ws)
     # Use the already-registered border style ids directly.  Assigning Border
     # objects per cell would make openpyxl de-duplicate every assignment
@@ -408,6 +413,13 @@ def presentation_snapshot(wb) -> dict[str, dict[str, Any]]:
     return result
 
 
+def expected_summary_filter_end(ws) -> int:
+    for r in range(2, ws.max_row + 1):
+        if ws.cell(r, 1).value == SUMMARY_TOTAL_LABEL:
+            return max(2, r - 1)
+    return max(55, ws.max_row)
+
+
 def verify_presentation_unchanged(wb, before: dict[str, dict[str, Any]]) -> None:
     """Verify every pre-existing presentation object is unchanged.
 
@@ -448,6 +460,14 @@ def verify_presentation_unchanged(wb, before: dict[str, dict[str, Any]]) -> None
                 "tab_color": str(ws.sheet_properties.tabColor or ""),
             }[key]
             if original[key] != current:
+                if (
+                    key == "auto_filter"
+                    and title == "公司汇总"
+                    and isinstance(original[key], str)
+                    and re.fullmatch(r"A1:AD\d+", original[key])
+                    and current == f"A1:AD{expected_summary_filter_end(ws)}"
+                ):
+                    continue
                 changed.append(f"{title}:{key}")
     if changed:
         raise ValueError("样式保护验证失败：" + ", ".join(changed[:12]))
@@ -606,6 +626,45 @@ def sumifs_formula(product_row: int, sheet: str, amount_col: str, id_col: str, l
     return f'=IF($C{product_row}="","",{inner})'
 
 
+def expand_summary_metadata(summary, last_product_row: int, total_row: int, end_row: int) -> None:
+    """Keep 公司汇总 conditional formatting, validation, table, and filter aligned with actual rows."""
+    effective_end = max(55, summary.max_row, end_row)
+    updated_cf: list[tuple[str, list[Any]]] = []
+    for cf in summary.conditional_formatting:
+        sq = str(cf.sqref)
+        rules = list(cf.rules)
+        match = re.fullmatch(r"(C|AC|AD)2:\1\d+", sq)
+        if match:
+            col = match.group(1)
+            sq = f"{col}2:{col}{effective_end}"
+            for rule in rules:
+                if rule.formula:
+                    rule.formula = [
+                        re.sub(r"(\$C\$2:\$C\$)\d+", rf"\g<1>{effective_end}", expr)
+                        for expr in rule.formula
+                    ]
+        updated_cf.append((sq, rules))
+    summary.conditional_formatting = ConditionalFormattingList()
+    for sq, rules in updated_cf:
+        for rule in rules:
+            summary.conditional_formatting.add(sq, rule)
+
+    for dv in summary.data_validations.dataValidation:
+        if re.fullmatch(r"C2:C\d+", str(dv.sqref)):
+            dv.sqref = f"C2:C{max(DEFAULT_SUMMARY_TARGET_ROWS, effective_end)}"
+
+    if isinstance(summary.auto_filter.ref, str) and re.fullmatch(r"A1:AD\d+", summary.auto_filter.ref):
+        summary.auto_filter.ref = f"A1:AD{last_product_row}"
+
+    for tbl in summary.tables.values():
+        if tbl.name == "CompanySummaryTable" or re.fullmatch(r"A1:AD\d+", str(tbl.ref or "")):
+            tbl.ref = f"A1:AD{total_row}"
+            tbl.totalsRowCount = 1
+            tbl.totalsRowShown = True
+            if tbl.autoFilter is not None and re.fullmatch(r"A1:AD\d+", str(tbl.autoFilter.ref or "")):
+                tbl.autoFilter.ref = f"A1:AD{last_product_row}"
+
+
 def rebuild_summary(wb, shop_name: str | None = None) -> int:
     summary = wb["公司汇总"]
     fixed_headers = [summary.cell(1, c).value for c in range(1, 31)]
@@ -613,7 +672,12 @@ def rebuild_summary(wb, shop_name: str | None = None) -> int:
         raise ValueError("公司汇总表头与固定30列表头不一致，已停止以避免破坏结构")
     manual_records, existing_order = existing_manual_by_id(summary)
     product_ids = collect_product_ids(wb, existing_order)
-    row_count = max(55, len(product_ids) + 1)
+    last_product_row = max(2, len(product_ids) + 1)
+    # 总计行紧贴最后一条商品数据行，商品ID 留空以免被当成商品。
+    total_row = last_product_row + 1
+    row_count = max(55, total_row)
+    if row_count > EXCEL_MAX_ROW:
+        raise ValueError(f"公司汇总行数（{row_count}）超过 Excel 最大行数限制（{EXCEL_MAX_ROW}）")
     old_max = max(summary.max_row, 55)
     template_row = 2
     for r in range(2, row_count + 1):
@@ -623,11 +687,12 @@ def rebuild_summary(wb, shop_name: str | None = None) -> int:
                 target = summary.cell(r, c)
                 if source.has_style:
                     target._style = copy(source._style)
-                target.alignment = copy(source.alignment)
-                target.border = copy(source.border)
-                target.fill = copy(source.fill)
-                target.font = copy(source.font)
-                target.number_format = source.number_format
+                else:
+                    target.alignment = copy(source.alignment)
+                    target.border = copy(source.border)
+                    target.fill = copy(source.fill)
+                    target.font = copy(source.font)
+                    target.number_format = source.number_format
     for r in range(2, max(old_max, row_count) + 1):
         for c in range(1, 31):
             summary.cell(r, c).value = None
@@ -671,9 +736,6 @@ def rebuild_summary(wb, shop_name: str | None = None) -> int:
             summary.cell(offset, header_col["店铺"], shop_name)
         for header, builder in formula_by_header.items():
             summary.cell(offset, header_col[header], builder(offset))
-    last_product_row = max(2, len(product_ids) + 1)
-    # 总计行紧贴最后一条商品数据行，商品ID 留空以免被当成商品。
-    total_row = last_product_row + 1
     # 总计行之后的模板预留空白行保留公式，便于后续追加商品。
     for r in range(total_row + 1, row_count + 1):
         for header, builder in formula_by_header.items():
@@ -713,6 +775,7 @@ def rebuild_summary(wb, shop_name: str | None = None) -> int:
             total_formula = f"-{total_formula}"
         summary.cell(total_row, header_col[header], f"={total_formula}")
 
+    expand_summary_metadata(summary, last_product_row, total_row, max(old_max, row_count))
     assert [summary.cell(1, c).value for c in range(1, 31)] == fixed_headers
     return len(product_ids)
 
