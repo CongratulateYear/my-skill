@@ -121,15 +121,8 @@ class SerialTests(unittest.TestCase):
         self.signed_in = True
 
     def start_first_company(self):
-        rc, summary = self.execute()
-        self.assertEqual(rc, 3)
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_required')
-        self.signed_in = False
-        rc, summary = self.execute(self.argv(True) + ['--record-logout'])
-        self.assertEqual(rc, 3)
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_verified')
-        self.signed_in = True
-        return self.execute(self.argv(True))
+        return self.execute()
+
 
     def test_old_session_cannot_start_next_company(self):
         rc, summary = self.start_first_company()
@@ -157,46 +150,33 @@ class SerialTests(unittest.TestCase):
         self.assertEqual(self.calls, [('A', 'export'), ('B', 'export')])
         self.assertEqual(self.gates.count(('A', 'tgc')), 1)
         self.assertEqual(self.gates.count(('B', 'tgc')), 1)
-        self.assertEqual(self.switch_probes.count(True), 4)
-        self.assertEqual(self.switch_probes.count(False), 3)
+        self.assertEqual(self.switch_probes.count(True), 3)
+        self.assertEqual(self.switch_probes.count(False), 2)
 
-    def test_first_company_requires_signed_out_checkpoint(self):
+    def test_first_company_already_signed_out_starts_directly(self):
+        self.signed_in = False
         rc, summary = self.execute()
         self.assertEqual(rc, 3)
-        self.assertIsNone(summary['current_company'])
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_required')
-        self.assertEqual(summary['recovery']['target_company'], 'A')
-        self.assertEqual(self.calls, [])
-        self.assertNotIn(('A', 'tgc'), self.gates)
-        for state in (True, None):
-            self.signed_in = state
-            rc, summary = self.execute(self.argv(True) + ['--record-logout'])
-            self.assertEqual(rc, 3)
-            self.assertIsNone(summary['current_company'])
-            self.assertEqual(summary['recovery']['reason'], 'switch_logout_unverified')
-        self.signed_in = False
-        rc, summary = self.execute(self.argv(True) + ['--record-logout'])
-        self.assertIsNone(summary['current_company'])
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_verified')
-        rc, summary = self.execute(self.argv(True))
-        self.assertEqual(rc, 3)
-        self.assertIsNone(summary['current_company'])
-        self.assertEqual(summary['recovery']['reason'], 'switch_login_unverified')
-        self.signed_in = True
-        rc, summary = self.execute(self.argv(True))
-        self.assertEqual(rc, 3)
         self.assertEqual(summary['recovery']['reason'], 'planned_company_switch')
+        self.assertEqual(self.switch_probes, [])
         self.assertEqual(self.calls, [('A', 'export')])
+
+    def test_first_company_starts_without_logout_round_trip(self):
+        rc, summary = self.execute()
+        self.assertEqual(rc, 3)
+        self.assertEqual(summary['current_company'], 'A')
+        self.assertEqual(summary['recovery']['reason'], 'planned_company_switch')
+        self.assertEqual(summary['next_company'], 'B')
+        self.assertEqual(self.calls, [('A', 'export')])
+        self.assertEqual(self.switch_probes, [])
+        self.assertEqual(self.gates.count(('A', 'tgc')), 1)
+
 
     def test_record_logout_after_multiple_completed_companies_targets_next_pending(self):
         argv = self.argv()
         argv.insert(argv.index('--batch-folder'), 'C')
-        self.signed_in = False
         self.assertEqual(self.execute(argv)[0], 3)
-        self.assertEqual(self.execute(argv + ['--resume', '--record-logout'])[0], 3)
-        self.signed_in = True
         argv.append('--resume')
-        self.assertEqual(self.execute(argv)[0], 3)
         self.switch_account(argv)
         rc, summary = self.execute(argv)
         self.assertEqual(rc, 3)
@@ -220,11 +200,7 @@ class SerialTests(unittest.TestCase):
         self.erp = True
         self.readiness[('A', 'erp')] = {'session_status': 'session_expired'}
         rc, summary = self.execute()
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_required')
-        self.signed_in = False
-        self.execute(self.argv(True) + ['--record-logout'])
-        self.signed_in = True
-        rc, summary = self.execute(self.argv(True))
+        self.assertEqual(summary['recovery']['reason'], 'session_expired')
         self.assertEqual(summary['execution_status'], 'awaiting_agent')
         self.assertEqual(self.calls, [('A', 'export')])
         self.readiness.clear()
@@ -241,7 +217,7 @@ class SerialTests(unittest.TestCase):
     def test_user_wait_stays_wait_and_unknown_exit_is_not_login(self):
         self.readiness[('A', 'tgc')] = {'reason': 'captcha_required'}
         rc, summary = self.execute()
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_required')
+        self.assertEqual(summary['recovery']['reason'], 'captcha_required')
         argv = self.argv(True)
         self.signed_in = False
         self.execute(argv + ['--record-logout'])
@@ -257,12 +233,7 @@ class SerialTests(unittest.TestCase):
 
     def test_same_cause_bounded_and_no_next_company(self):
         self.readiness[('A', 'tgc')] = {'reason': 'wrong-company'}
-        self.assertEqual(self.execute()[1]['recovery']['reason'], 'switch_logout_required')
-        self.signed_in = False
-        self.execute(self.argv(True) + ['--record-logout'])
-        self.signed_in = True
-        first = self.execute(self.argv(True))[1]
-        self.assertEqual(first['execution_status'], 'awaiting_agent')
+        self.assertEqual(self.execute()[1]['recovery']['reason'], 'wrong-company')
         result = self.execute(self.argv(True))[1]
         self.assertEqual(result['execution_status'], 'failed')
         self.assertEqual(result['recovery']['agent_attempts'], 2)
@@ -271,10 +242,9 @@ class SerialTests(unittest.TestCase):
     def test_interrupt_binding_mismatch_preserves_current_company(self):
         self.interrupt = True
         self.signed_in = False
-        self.assertEqual(self.execute()[1]['recovery']['reason'], 'switch_logout_required')
-        self.assertEqual(self.execute(self.argv(True) + ['--record-logout'])[1]['recovery']['reason'], 'switch_logout_verified')
+        self.assertEqual(self.execute()[1]['execution_status'], 'failed')
+        self.assertEqual(self.switch_probes, [])
         self.signed_in = True
-        self.assertEqual(self.execute(self.argv(True))[1]['execution_status'], 'failed')
         self.interrupt = False
         for argv in (self.argv(True)[0:1] + ['B', 'A'] + self.argv(True)[3:],
                      [x if x != '2026-09-01' else '2026-09-02' for x in self.argv(True)]):
@@ -310,13 +280,11 @@ class SerialTests(unittest.TestCase):
         argv.insert(argv.index('--batch-folder'), 'C')
         self.signed_in = False
         rc, summary = self.execute(argv)
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_required')
-        rc, summary = self.execute(argv + ['--resume', '--record-logout'])
-        self.assertEqual(summary['recovery']['reason'], 'switch_logout_verified')
-        self.signed_in = True
+        self.assertEqual(summary['recovery']['reason'], 'planned_company_switch')
+        self.assertEqual(self.switch_probes, [])
         argv.append('--resume')
+        self.signed_in = True
         for expected_current, expected_next, remaining in (('A', 'B', ['B', 'C']), ('B', 'C', ['C'])):
-            rc, summary = self.execute(argv)
             self.assertEqual(rc, 3)
             self.assertEqual(summary['current_company'], expected_current)
             self.assertEqual(summary['next_company'], expected_next)
@@ -326,7 +294,8 @@ class SerialTests(unittest.TestCase):
             if '--resume' not in argv:
                 argv.append('--resume')
             self.switch_account(argv)
-        self.assertEqual(self.execute(argv)[0], 0)
+            rc, summary = self.execute(argv)
+        self.assertEqual(rc, 0)
         calls, gates = list(self.calls), list(self.gates)
         self.assertEqual(self.execute(argv)[0], 0)
         self.assertEqual(self.calls, calls)
@@ -359,6 +328,24 @@ class SerialTests(unittest.TestCase):
             self.execute()
         self.assertEqual(path.read_text(), '{"stage":"new"}')
         self.assertFalse((self.runtime(self.batch) / 'serial-inputs.json').exists())
+
+    def test_process_and_summary_status_must_agree(self):
+        for code, status, expected in ((1, 'completed', 2), (1, 'awaiting_agent', 3),
+                                       (0, 'awaiting_user', 3), (7, 'failed', 2)):
+            with self.subTest(code=code, status=status):
+                def company_main(argv):
+                    if '--dry-run' in argv:
+                        return 0
+                    print(json.dumps({'summary': {'execution_status': status}}))
+                    return code
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    rc = b.execute(self.argv() + ['--resume'] if
+                                   (self.runtime(self.batch) / 'serial-inputs.json').exists()
+                                   else self.argv(), company_main)
+                summary = json.loads(output.getvalue().splitlines()[-1])['summary']
+                self.assertEqual(rc, expected)
+                self.assertEqual(summary['execution_status'],
+                                 'failed' if status == 'completed' else status)
 
     def test_cli_dry_run_and_secrets_rejected_without_writes(self):
         with contextlib.redirect_stdout(io.StringIO()):

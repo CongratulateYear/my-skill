@@ -9,6 +9,43 @@ import fine_product_lookup as lookup
 
 
 class FineLookupTests(unittest.TestCase):
+    def test_history_requests_use_current_timestamp_for_all_pages(self):
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+
+        calls = []
+
+        class Reply:
+            status = 200
+            def __init__(self, url, rows, page):
+                self.url, self.rows, self.page = url, rows, page
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def geturl(self): return self.url
+            def read(self, limit):
+                return json.dumps({'data': self.rows, 'pagination': {
+                    'pageNo': self.page, 'pageSize': 1, 'total': 2}}).encode()
+
+        class Session:
+            def open(self, request, timeout):
+                parts = urlsplit(request.full_url)
+                params = parse_qs(parts.query)
+                calls.append((parts.path, params, request.method))
+                page = int(params['pageNo'][0])
+                return Reply(request.full_url, [{'tradeId': params['tradeId'][0],
+                    'auctionId': str(page), 'auctionTitle': '商品'}], page)
+
+        with patch.object(lookup.time, 'time_ns', return_value=1788164304935000000):
+            lookup.fetch_pages(Session(), ['123', '456'], {}, page_size=1)
+        self.assertEqual(len(calls), 4)
+        for path, params, method in calls:
+            self.assertEqual(path, '/ds/api/v2/orderManagement/getTradeOrderHistory')
+            self.assertEqual(method, 'GET')
+            self.assertEqual(params['sourceTradeGmtCreateEnd'], ['1788164304935'])
+            self.assertEqual(params['status'], ['ALL'])
+        self.assertEqual([params['tradeId'][0] for _, params, _ in calls],
+                         ['123', '123', '456', '456'])
+
     @staticmethod
     def _make_fine_workbook(path, product_id, title):
         from openpyxl import Workbook

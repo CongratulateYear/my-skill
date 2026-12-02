@@ -13,7 +13,7 @@ def publish_orders(sources, target, resume=False):
     import hashlib
     plans=[]
     for index, source in enumerate(sources, 1):
-        output=target.with_name(target.name+('' if index == 1 else '_'+str(index))).with_suffix('.xlsx')
+        output=target.with_name(target.name+('' if index == 1 else '_'+str(index))+'.xlsx')
         content=Path(source).read_bytes()
         if output.exists() and (not resume or output.is_symlink() or output.read_bytes()!=content):
             raise ValueError('ERP交付文件已存在或被修改；不覆盖：'+str(output))
@@ -172,7 +172,7 @@ def main(argv=None):
                           recovery_action=recovery_action('preparation_required', a.expect_company, a.bridge_url))
             save_result(report, safe_result_path)
             print(json.dumps(stdout_summary(report), ensure_ascii=False)); return 0
-        if not a.resume and (target.with_suffix('.xlsx').exists() or target.with_suffix('.zip').exists()):
+        if not a.resume and (target.with_name(target.name+'.xlsx').exists() or target.with_name(target.name+'.zip').exists()):
             raise ValueError('订单下载输出已存在，用--resume核实原任务或指定新目录')
         if a.dry_run:
             print(json.dumps({'dryRun':True,'orderCount':len(ids),'outputBase':str(target),'matching':bool(a.trigger)},ensure_ascii=False));return 0

@@ -26,6 +26,12 @@ class PolicyTests(unittest.TestCase):
                                          event='failed', event_consumed=True),
                          'yield_until_host_event')
 
+    def test_completion_event_must_belong_to_current_job(self):
+        self.assertEqual(p.wait_decision(job_id='job2', last_read_job='job2',
+                         event='completed', event_job_id='job1'), 'yield_until_host_event')
+        self.assertEqual(p.wait_decision(job_id='job2', event='completed',
+                         event_job_id='job2'), 'collect_once')
+
     def test_waiting_user_rounds_do_not_repeat_read_or_prompt(self):
         key = 'company-batch-job-missing-token'
         self.assertEqual(p.input_wait_decision(waiting_key=key), 'ask_once')

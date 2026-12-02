@@ -3,7 +3,7 @@
 
 公司级日志复用本次发布凭证；ERP失败后续跑不重导已完成账单。
 多公司仍由上层严格串行。凭据仅内存，ERP身份约束独立提供。
-退出码0=流水线完成（仍需查看ERP部分缺单报告），3=登录需干预，其他=失败。
+退出码0=流水线完成，3=等待恢复或换号，2=失败。匹配结果另见摘要。
 """
 from __future__ import annotations
 
@@ -43,11 +43,13 @@ def check_dependencies() -> None:
         if not script.is_file()
     ]
     if missing:
-        raise SystemExit(
+        print(
             "缺少依赖 skill，本 skill 无法运行：\n" + "\n".join(missing)
             + "\n「淘工厂资产盘算」与 淘工厂登录/淘工厂导出/淘工厂合并 是一套，"
-            "安装本 skill 时必须同时安装这三个依赖 skill，请补装后重跑。"
+            "安装本 skill 时必须同时安装这三个依赖 skill，请补装后重跑。",
+            file=sys.stderr,
         )
+        raise SystemExit(2)
 
 
 def startup_preflight(company_folder, output_dir, *, merge_required):
@@ -278,7 +280,7 @@ def main(argv=None) -> int:
             return 2
 
     p = argparse.ArgumentParser(description="淘工厂资产盘算：登录闸门 → 导出 → 合并（单公司）",
-        epilog="多公司统一入口：用 --companies 公司A 公司B 替代 --company-name，必须固定 --batch-folder；多公司每次启动未开始的公司（含首家与换号）均先以原命令加 --resume --record-logout 验证已退出，再登录目标公司并以 --resume 续跑。多公司不接收凭据、fetch或账号输入。")
+        epilog="多公司统一入口：用 --companies 公司A 公司B 替代 --company-name，必须固定 --batch-folder；首家登录并通过服务端验证后直接启动，后续换号先以原命令加 --resume --record-logout 验证已退出，再登录目标公司并以 --resume 续跑。退出码：0完成，3等待恢复或换号，2失败。多公司不接收凭据、fetch或账号输入。")
     p.add_argument("--company-name", required=True, help="公司/店铺名称，取用户消息原文")
     p.add_argument("--mode", choices=["full", "export"], default="full",
                    help="full=导出+合并（淘工厂资产盘算）；export=仅导出（淘工厂资产盘算导出）")
@@ -467,5 +469,16 @@ def main(argv=None) -> int:
         return 2
 
 
+def configure_cli_encoding():
+    """Keep CLI output and every inherited Python child on UTF-8."""
+    import os
+    os.environ['PYTHONIOENCODING'] = 'utf-8'
+    os.environ['PYTHONUTF8'] = '1'
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+
+
 if __name__ == "__main__":
+    configure_cli_encoding()
     raise SystemExit(main())

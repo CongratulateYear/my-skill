@@ -346,8 +346,10 @@ def delivery_summary(journal, folder, main_workbook=None):
     completed = journal.get('stage') == 'complete'
     # Unknown historical evidence must never become an all-matched conclusion.
     match_complete = matching_status == 'complete_match' and review_rows == 0
-    if erp.get('skipped') in ('confirmed_zero', 'no_order_id', 'taogongchang_selected'):
-        match_complete = erp.get('skipped') == 'confirmed_zero'
+    if erp.get('skipped') == 'confirmed_zero':
+        match_complete = True
+    elif erp.get('skipped') == 'no_order_id':
+        match_complete = False
     conclusion = ('流程未完成，需要处理后续跑' if not completed else
                   '流程完成，匹配完整' if match_complete else '流程完成，存在待核查')
     return {
@@ -458,9 +460,11 @@ def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve):
             summary = delivery_summary(journal, folder)
             recovery = progress.handoff or {}
             summary['execution_status'] = recovery.get('execution_status', 'failed')
+            summary['conclusion'] = '流程未完成，需要处理后续跑'
             summary['recovery'] = recovery or None
             print(json.dumps({'summary': summary}, ensure_ascii=False), flush=True)
-        return result
+            return 3 if summary['execution_status'] in {'awaiting_agent', 'awaiting_user'} else 2
+        return 0
 
 
 def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress):

@@ -50,4 +50,85 @@ class PipelineTests(unittest.TestCase):
             outputs[1].write_bytes(b'external edit')
             with self.assertRaises(ValueError):j.publish_orders(books,dest,True)
 
+    def test_dotted_shop_shards_preserve_names_contents_and_resume(self):
+        for shop in ('acme.shop', 'acme.shop.cn'):
+            with self.subTest(shop=shop), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                sources = []
+                for index in range(3):
+                    source = root / ('part' + str(index) + '.xlsx')
+                    source.write_bytes(('shard ' + str(index)).encode())
+                    sources.append(source)
+                target = root / 'business' / (shop + '_聚水潭订单')
+                outputs = j.publish_orders(sources, target)
+                expected = [target.parent / (target.name + suffix + '.xlsx')
+                            for suffix in ('', '_2', '_3')]
+                self.assertEqual(outputs, expected)
+                self.assertEqual(len(set(outputs)), 3)
+                self.assertEqual([path.read_bytes() for path in outputs],
+                                 [path.read_bytes() for path in sources])
+                self.assertEqual(j.publish_orders(sources, target, resume=True), outputs)
+                with self.assertRaises(ValueError):
+                    j.publish_orders(sources, target)
+                outputs[2].write_bytes(b'external edit')
+                with self.assertRaises(ValueError):
+                    j.publish_orders(sources, target, resume=True)
+                self.assertEqual(outputs[2].read_bytes(), b'external edit')
+
+    def test_dotted_shop_existing_outputs_block_before_session(self):
+        for extension in ('.xlsx', '.zip'):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                existing = root / ('acme.shop_聚水潭订单' + extension)
+                existing.write_bytes(b'existing export')
+                with patch.object(j, 'build_session', side_effect=AssertionError('no session')), \
+                     patch.object(j, 'runtime_for', side_effect=AssertionError('no runtime')), \
+                     patch.object(j, 'run_export', side_effect=AssertionError('no export')), \
+                     redirect_stdout(io.StringIO()):
+                    code = j.main(['--order-ids', '123', '--shop-name', 'acme.shop',
+                                   '--output-dir', str(root)])
+                self.assertEqual(code, 2)
+                self.assertEqual(existing.read_bytes(), b'existing export')
+
+    def test_dotted_shop_cli_matches_and_receipts_all_published_shards(self):
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            fine = root / 'input' / 'fine.xlsx'
+            fine.parent.mkdir()
+            wb = Workbook()
+            wb.active.append(['主订单编号'])
+            wb.active.append(['123'])
+            wb.save(fine)
+            wb.close()
+            sources = [root / 'part1.xlsx', root / 'part2.xlsx']
+            for index, source in enumerate(sources):
+                source.write_bytes(('shard ' + str(index)).encode())
+            business = root / 'business'
+            result = root / 'result.json'
+            target = business / 'acme.shop_聚水潭订单'
+            expected = [business / 'acme.shop_聚水潭订单.xlsx',
+                        business / 'acme.shop_聚水潭订单_2.xlsx']
+            args = ['--fine-file', str(fine), '--shop-name', 'acme.shop',
+                    '--trigger', 'fine-export', '--output-dir', str(business),
+                    '--result-file', str(result)]
+            for resume in (False, True):
+                with patch.object(j, 'runtime_for', return_value=root / 'internal') as runtime, \
+                     patch.object(j, 'can_resume_offline', return_value=True), \
+                     patch.object(j, 'build_session', return_value={'session': None, 'headers': {}}), \
+                     patch.object(j, 'run_export', return_value={'output': 'synthetic.zip'}), \
+                     patch.object(j, 'unpack_export', return_value=sources), \
+                     patch.object(j, 'match_fines', return_value={'counts': {}}) as match, \
+                     redirect_stdout(io.StringIO()):
+                    self.assertEqual(j.main(args + (['--resume'] if resume else [])), 0)
+                self.assertTrue(all(call.args == (target.resolve(),) for call in runtime.call_args_list))
+                self.assertEqual(match.call_args.args[1], expected)
+                report = json.loads(result.read_text(encoding='utf-8'))
+                self.assertEqual(report['output'], str(expected[0]))
+                self.assertEqual(report['outputs'], [str(path) for path in expected])
+                self.assertEqual(report['receipt']['outputs_sha256'],
+                                 {str(path): hashlib.sha256(source.read_bytes()).hexdigest()
+                                  for path, source in zip(expected, sources)})
+
 if __name__=='__main__':unittest.main()

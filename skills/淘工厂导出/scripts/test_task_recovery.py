@@ -83,6 +83,43 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(bill.sys, 'argv', argv + ['--resume']), patch.object(bill, 'load_browser_headers', side_effect=AssertionError('must not load credentials')), self.assertRaisesRegex(RuntimeError, '禁止自动重建'):
             bill.main()
 
+    def test_session_failure_uses_shared_recovery_route_offline(self):
+        import tmall_session
+        with patch.object(tmall_session, 'build_session', side_effect=tmall_session.SessionError('synthetic failure')):
+            with self.assertRaises(ValueError) as caught:
+                bill.load_browser_headers()
+        from importlib.util import module_from_spec, spec_from_file_location
+        route_path = Path(bill.__file__).resolve().parents[2] / '淘工厂登录' / 'scripts' / 'ensure_login.py'
+        spec = spec_from_file_location('_test_login_recovery', route_path)
+        login = module_from_spec(spec)
+        spec.loader.exec_module(login)
+        message = str(caught.exception)
+        self.assertIn(login.RECOVERY_ROUTE, message)
+        for text in ('Playwright Extension', 'https://tgcwork.tmall.com/login', 'synthetic failure'):
+            self.assertIn(text, message)
+        for text in ('8899', 'bridge_agent.js', 'browser_bridge.py'):
+            self.assertNotIn(text, message)
+
+    def test_session_failure_route_discovery_and_fallback_are_isolated(self):
+        import tmall_session
+        for skill_name in ('淘工厂登录', 'taogongchang-login', None):
+            with self.subTest(skill_name=skill_name):
+                root = self.root / (skill_name or 'missing')
+                script = root / 'taogongchang-export' / 'scripts' / 'tmall_bill_download.py'
+                script.parent.mkdir(parents=True)
+                if skill_name:
+                    route = root / skill_name / 'scripts' / 'ensure_login.py'
+                    route.parent.mkdir(parents=True)
+                    route.write_text('RECOVERY_ROUTE = "isolated route"', encoding='utf-8')
+                error = tmall_session.SessionError('synthetic failure')
+                with patch.object(bill, '__file__', str(script)), \
+                     patch.object(tmall_session, 'build_session', side_effect=error):
+                    with self.assertRaises(ValueError) as caught:
+                        bill.load_browser_headers()
+                self.assertIs(caught.exception.__cause__, error)
+                self.assertIn('synthetic failure', str(caught.exception))
+                self.assertIn('isolated route' if skill_name else 'Playwright Extension', str(caught.exception))
+
     def test_task_id_boundary(self):
         for bad in (None, True, 123, '', ' a', '../a', 'a/b', 'a?b', 'a\n', 'a' * 129):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

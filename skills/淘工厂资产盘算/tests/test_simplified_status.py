@@ -39,6 +39,35 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(self.summary({'skipped': 'no_order_id'})['conclusion'], '流程完成，存在待核查')
         self.assertEqual(self.summary(stage='merged')['conclusion'], '流程未完成，需要处理后续跑')
 
+    def test_taogongchang_matching_conclusion_uses_actual_counts(self):
+        for review, status, conclusion in (
+                (0, 'complete_match', '流程完成，匹配完整'),
+                (1, 'needs_review', '流程完成，存在待核查')):
+            erp = {'skipped': 'taogongchang_selected', 'matching_status': status,
+                   'matching': {'counts': dict(matched=41, unmatched=review,
+                                               ambiguous=0, invalid=0, conflict=0)}}
+            result = self.summary(erp, mode='export')
+            self.assertEqual(result['conclusion'], conclusion)
+            self.assertEqual(result['review_focus']['review_rows'], review)
+        self.assertEqual(self.summary({'skipped': 'taogongchang_selected'})['conclusion'],
+                         '流程完成，存在待核查')
+
+    def test_company_exit_codes_follow_execution_status(self):
+        from tempfile import TemporaryDirectory
+        for status, expected in (('awaiting_agent', 3), ('awaiting_user', 3), ('failed', 2)):
+            with self.subTest(status=status), TemporaryDirectory() as directory:
+                def execute(*args):
+                    args[-1].handoff = {'execution_status': status}
+                    return 17
+                with patch.object(c, '_execute', side_effect=execute), \
+                        contextlib.redirect_stdout(io.StringIO()) as output, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    code = c.execute(object(), Path(directory), [], None, None, None, [], None)
+                summary = json.loads(output.getvalue().splitlines()[-1])['summary']
+                self.assertEqual(code, expected)
+                self.assertEqual(summary['execution_status'], status)
+                self.assertEqual(summary['conclusion'], '流程未完成，需要处理后续跑')
+
     def test_playwright_recovery_does_not_assume_login_or_request_password(self):
         for code in ('extension_not_connected', 'playwright_unavailable'):
             result = c.erp_recovery_status({'session_status': code, 'raw_response': 'SECRET'})

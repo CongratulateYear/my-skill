@@ -361,8 +361,8 @@ def load_browser_headers(
 ) -> tuple[dict[str, str], Any]:
     """复用本机浏览器已登录的天猫会话，省去手工复制 fetch。
 
-    传输层由 tmall_session.build_session 决定：cookie 库优先，读不出来（Windows
-    v20 App Bound Encryption / Edge 独占 Cookies 文件）时自动回退到「页面内 fetch 桥」。
+    默认通过官方 Playwright Extension 获取会话，登录恢复使用 Magpie 自建标签页；
+    cookie 为显式兼容选项。
     """
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -372,14 +372,33 @@ def load_browser_headers(
     try:
         built = tmall_session.build_session(transport, browser, tmall_session.DEFAULT_DOMAIN, bridge_url)
     except tmall_session.SessionError as exc:
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        recovery_route = (
+            "请检查官方 Playwright Extension 连接，并按淘工厂登录技能在自己的 Magpie 新标签页"
+            "打开 https://tgc.tmall.com/ds/page/supplier/home 恢复登录，"
+            "登录表单入口为 https://tgcwork.tmall.com/login，随后重新验证服务端登录态。"
+        )
+        skills_root = Path(__file__).resolve().parents[2]
+        for skill_name in ("淘工厂登录", "taogongchang-login"):
+            route_file = skills_root / skill_name / "scripts" / "ensure_login.py"
+            if not route_file.is_file():
+                continue
+            try:
+                spec = spec_from_file_location("_tgc_login_recovery", route_file)
+                if spec is None or spec.loader is None:
+                    continue
+                module = module_from_spec(spec)
+                spec.loader.exec_module(module)
+                recovery_route = module.RECOVERY_ROUTE
+                break
+            except Exception:
+                continue
+
         raise ValueError(
-            "拿不到天猫登录态（cookie 库与浏览器桥都不可用）。先运行 "
-            "`python3 scripts/ensure_login.py` 确认状态；桥路线需要先 "
-            "`python scripts/browser_bridge.py --port 8899` 并用 magpie-browser 的 evaluate "
-            "在已登录的 tgc.tmall.com 标签里执行 scripts/bridge_agent.js；"
-            "如果浏览器本身没登录，用 magpie-browser 在当前已打开的浏览器里打开 "
-            "https://tgcwork.tmall.com/login 完成登录（新开 Magpie 标签页，不要新开浏览器），"
-            "然后重跑本命令。" + (f"（诊断：{str(exc).splitlines()[0]}）" if str(exc) else "")
+            "拿不到天猫登录态，扩展连接失败不等于浏览器未登录。"
+            + recovery_route
+            + (f"（诊断：{str(exc).splitlines()[0]}）" if str(exc) else "")
         ) from exc
     headers, session = built["headers"], built["session"]
     if not tmall_session.check_session(headers, session):

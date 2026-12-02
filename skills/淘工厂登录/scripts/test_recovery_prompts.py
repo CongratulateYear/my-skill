@@ -50,8 +50,12 @@ class RecoveryPromptTests(unittest.TestCase):
                      "页面存在任何登录信息/已登录（无论当前是什么公司），先在自己的页真实退出，再登录用户本轮给定账号",
                      "不对比已登录公司的名称或手机号"):
             self.assertIn(word, ensure_login.RECOVERY_ROUTE)
-        for word in ("用户本轮给定凭据", "保留自动填充", "先 click 聚焦再 type", "掩码位数未截断", "验证码由用户人工完成"):
+        for word in ("用户本轮给定凭据", "先清空账号", "再清空密码框", "账号输入触发的自动填充",
+                     "在内存中恢复本轮用户原始消息", "不得恢复到文件或回显密码", "先 click 聚焦再 type",
+                     "掩码位数未截断", "验证码由用户人工完成", "https://tgcwork.tmall.com/login"):
             self.assertIn(word, ensure_login.RECOVERY_ROUTE)
+        self.assertNotIn("保留自动填充", ensure_login.RECOVERY_ROUTE)
+        self.assertNotIn("不得从历史会话恢复凭据", ensure_login.RECOVERY_ROUTE)
         self.assertNotIn("--expect-company", ensure_login.RECOVERY_ROUTE)
         self.assertNotIn("erpMobile", ensure_login.RECOVERY_ROUTE)
 

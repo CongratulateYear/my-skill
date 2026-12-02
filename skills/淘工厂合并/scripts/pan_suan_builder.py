@@ -823,13 +823,13 @@ def recalculate_with_libreoffice(output: Path, fixed_headers: list[Any]) -> bool
             if completed.returncode != 0 or not candidate.exists():
                 raise RuntimeError("LibreOffice Kit failed to produce the recalculated workbook")
             validation = load_workbook(candidate, read_only=True, data_only=False)
-            if "公司汇总" not in validation.sheetnames or "所有商品效果数据导出" not in validation.sheetnames:
+            try:
+                if "公司汇总" not in validation.sheetnames or "所有商品效果数据导出" not in validation.sheetnames:
+                    raise ValueError("Recalculated workbook is missing required worksheets")
+                if [validation["公司汇总"].cell(1, c).value for c in range(1, 31)] != fixed_headers:
+                    raise ValueError("Recalculated workbook summary headers changed")
+            finally:
                 validation.close()
-                return False
-            if [validation["公司汇总"].cell(1, c).value for c in range(1, 31)] != fixed_headers:
-                validation.close()
-                return False
-            validation.close()
             import importlib.util
             cache_spec = importlib.util.spec_from_file_location("tgc_recalc_cache", Path(__file__).with_name("recalc_cache.py"))
             cache_module = importlib.util.module_from_spec(cache_spec)
@@ -1011,12 +1011,15 @@ def merge(
                 raise ValueError(f"预期Sheet未通过保存后验证：{expected_target}")
         finally:
             validation.close()
+        recalculated = False
+        if recalculate:
+            recalculated = recalculate_with_libreoffice(tmp, original_summary_headers)
+            if not recalculated:
+                raise RuntimeError("LibreOffice Kit did not certify formula cache recalculation")
         os.replace(tmp, output)
     finally:
         if tmp.exists():
             tmp.unlink()
-
-    recalculated = recalculate_with_libreoffice(output, original_summary_headers) if recalculate else False
 
     return {
         "output": str(output),

@@ -7,12 +7,13 @@ from __future__ import annotations
 import io
 import json
 import re
+import time
 from decimal import Decimal, InvalidOperation
 from urllib.request import Request
 from urllib.error import URLError
 from urllib.parse import urlencode
 
-API_URL = 'https://tgc.tmall.com/ds/api/v2/orderManagement/orderList'
+API_URL = 'https://tgc.tmall.com/ds/api/v2/orderManagement/getTradeOrderHistory'
 REFERER = 'https://tgc.tmall.com/ds/page/supplier/order-manage?c2mNavigatorShellPage=1&c2mNavigatorPageOpener='
 
 
@@ -20,9 +21,11 @@ class LookupError(ValueError):
     pass
 
 
-def request_params(order_ids, page_no=1, page_size=10):
+def request_params(order_ids, page_no=1, page_size=10, *, end_timestamp=None):
+    if end_timestamp is None:
+        end_timestamp = time.time_ns() // 1_000_000
     return {'status': 'ALL', 'pageSize': page_size, 'pageNo': page_no,
-            'tradeId': ','.join(order_ids)}
+            'tradeId': ','.join(order_ids), 'sourceTradeGmtCreateEnd': end_timestamp}
 
 
 def _rows(payload):
@@ -358,12 +361,13 @@ def fetch_pages(session, order_ids, headers, page_size=10, max_pages=100):
         'cookie','user-agent','accept','x-xsrf-token','x-requested-with'}}
     request_headers['Referer'] = REFERER
     payloads = []
+    end_timestamp = time.time_ns() // 1_000_000
     for start in range(0, len(order_ids)):
         chunk = order_ids[start:start+1]
         seen = set()
         for page_no in range(1, max_pages+1):
-            request = Request(API_URL+'?'+urlencode(request_params(chunk, page_no, page_size)),
-                              method='GET')
+            params = request_params(chunk, page_no, page_size, end_timestamp=end_timestamp)
+            request = Request(API_URL+'?'+urlencode(params), method='GET')
             for key, value in request_headers.items():
                 request.add_unredirected_header(key.capitalize(), value)
             try:

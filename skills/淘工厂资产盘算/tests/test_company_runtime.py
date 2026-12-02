@@ -225,7 +225,7 @@ class RuntimeTests(unittest.TestCase):
             with patch.object(tgc_runtime,'runtime_for',return_value=state),patch.object(c,'load_module',side_effect=loader):
                 for resume in (False,True):
                     args.resume=resume
-                    self.assertEqual(c.execute(args,folder,['export'],None,run,gate,None,lambda *a:Path(td)/'jushuitan.py'),3)
+                    self.assertEqual(c.execute(args,folder,['export'],None,run,gate,None,lambda *a:Path(td)/'jushuitan.py'),2)
             self.assertEqual(sum(cmd[0]=='export' for cmd in calls),1)
             self.assertEqual(len(sessions),2)
             self.assertEqual(sum('--prepare-only' in cmd for cmd in calls),2)

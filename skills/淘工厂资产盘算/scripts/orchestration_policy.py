@@ -35,7 +35,7 @@ def bridge_precheck(url=None):
 
 
 def wait_decision(*, job_id, last_read_job=None, event=None, diagnostic=False,
-                  event_consumed=False):
+                  event_consumed=False, event_job_id=None):
     """Pure agent-side guard, including continuation rounds; not a job scheduler.
 
     Keep last_read_job in session task context after a read. Auto continuation and
@@ -46,7 +46,9 @@ def wait_decision(*, job_id, last_read_job=None, event=None, diagnostic=False,
     """
     if not job_id:
         return 'no_job'
-    if (event in ('completed', 'failed') and not event_consumed) or diagnostic:
+    terminal_event = (event in ('completed', 'failed') and not event_consumed
+                      and event_job_id in (None, job_id))
+    if terminal_event or diagnostic:
         return 'collect_once'
     if last_read_job == job_id:
         return 'yield_until_host_event'
