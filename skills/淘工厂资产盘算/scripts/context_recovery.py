@@ -83,7 +83,7 @@ def resume_arguments(bound, refs, runtime_options=None):
         raise ValueError('invalid serial input binding')
     argv = ['--companies', *bound['companies']]
     for key, value in sorted(bound['inputs'].items()):
-        if key == '--erp-proven-partner-consent' and type(value) is bool:
+        if key in ('--erp-proven-partner-consent', '--amount-audit') and type(value) is bool:
             if value:
                 argv.append(key)
         elif isinstance(key, str) and isinstance(value, str):

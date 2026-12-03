@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 
 import tmall_bill_download as bill
 
@@ -62,6 +63,9 @@ class RecoveryTests(unittest.TestCase):
         disk = bill.load_resume_state(self.args._task_state_file)
         self.assertEqual(disk['remoteTasks']['product-loan']['taskId'], 'DB_123')
         self.assertEqual(disk['completedModules'], [])
+        self.assertEqual(disk['failureDetails']['module'], 'product-loan')
+        self.assertEqual(disk['failureDetails']['operation'], 'download')
+        self.assertEqual(disk['failureDetails']['error_type'], 'OSError')
         calls.clear()
         file = self.root / 'fixture.xlsx'
         file.write_bytes(b'synthetic')
@@ -130,6 +134,30 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(bill.find_task_id({'message': 'DB_123'}))
         with self.assertRaises(ValueError):
             bill.download_and_extract('https://offline.invalid', self.root, '../a')
+
+    def test_idempotent_requests_retry_transient_tls_eof(self):
+        class Response:
+            def read(self):
+                return b'{"success": true, "data": []}'
+            def close(self):
+                pass
+
+        class Session:
+            def __init__(self):
+                self.calls = 0
+            def open(self, request, timeout):
+                self.calls += 1
+                if self.calls < 3:
+                    raise URLError('SSL: UNEXPECTED_EOF_WHILE_READING')
+                return Response()
+
+        session = Session()
+        with patch.object(bill.time, 'sleep') as sleep:
+            _, payload = bill.post(session, 'https://offline.invalid/ds/api/v1/hosting/task/pageListDownloadTask', {}, {})
+        self.assertEqual(payload, {'success': True, 'data': []})
+        self.assertEqual(session.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(bill.LAST_REQUEST_DIAGNOSTIC['retry_count'], 2)
 
     def test_intent_precedes_create_and_id_immediately_persists(self):
         def create():

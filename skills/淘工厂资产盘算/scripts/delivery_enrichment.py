@@ -1,5 +1,6 @@
 """Local delivery enrichment. Never changes source bills or calls remote ERP."""
 import os
+import json
 from decimal import Decimal
 import re
 from pathlib import Path
@@ -122,15 +123,33 @@ def recalculate(source, destination, node=None, cli=None, progress=None):
         raw = Path(td)/'lo-calculated.xlsx'
         if progress: progress('delivery_engine')
         # 600 seconds bounds only the external formula engine, not delivery as a whole.
-        subprocess.run([str(node), str(cli), 'recalculate', '--input', str(Path(source).resolve()),
-                        '--output', str(raw)], check=True, timeout=600)
+        completed = subprocess.run([str(node), str(cli), 'recalculate', '--input', str(Path(source).resolve()),
+                                   '--output', str(raw)], check=False, capture_output=True,
+                                   text=True, encoding='utf-8', errors='replace', timeout=600)
+        if completed is None:
+            completed = type('Completed', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+        engine_records = []
+        for line in ((completed.stdout or '') + '\n' + (completed.stderr or '')).splitlines():
+            try:
+                record = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(record, dict):
+                engine_records.append(record)
+        if completed.returncode != 0:
+            raise RuntimeError('公式重算引擎失败；请查看交付状态后续跑')
         if progress: progress('delivery_cache_transfer')
         counts = module.transplant_caches(source,raw,destination)
     # transplant_caches already reopens the output and checks original data,
     # formulas and every cache. Do not repeat that scan through openpyxl.
+    missing_fonts = sorted({font for record in engine_records for font in (record.get('missingFonts') or [])
+                            if isinstance(font, str) and font.strip()})
     return {'ok': True, 'formula_count': counts['formula_caches'],
             'engine': 'LibreOffice Kit', 'cache_transfer': counts,
-            'validation_basis': 'cache_transplant_verified'}
+            'validation_basis': 'cache_transplant_verified',
+            'font_diagnostics': {'status': 'missing_fonts' if missing_fonts else 'ok',
+                                 'missing_fonts': missing_fonts,
+                                 'engine_messages': len(engine_records)}}
 
 
 def verify_calculated(source, calculated):
@@ -188,7 +207,7 @@ def verify_calculated(source, calculated):
         before.close(); after.close(); cached.close()
 
 
-def enrich(output, erp, fine, runtime, receipt=None, progress=None):
+def enrich(output, erp, fine, runtime, receipt=None, progress=None, amount_audit=False):
     """Prepare verified output; caller journals hashes BEFORE atomic publication."""
     output = Path(output)
     with tempfile.TemporaryDirectory(prefix='delivery-', dir=runtime) as td:
@@ -211,17 +230,28 @@ def enrich(output, erp, fine, runtime, receipt=None, progress=None):
             review = _append_review(wb, erp, fine)
             if progress: progress('delivery_coverage')
             coverage = coverage_helper._append_coverage(wb, receipt)
+            audit_module = None
+            if amount_audit:
+                audit_module = helper('delivery_audit')
+                audit_module.populate_audit(wb)
             wb.save(coverage_path)
         finally:
             wb.close()
-        # User-selected lean flow: no extra financial audit sheet/full-book audit.
+        audit_result = {'status': 'not_requested', 'verified': None, 'blocking': False, 'counts': None}
         # Matching/fine invariants, one inventory check and cache transfer remain.
         result = recalculate(coverage_path, calculated, progress=progress) if progress else recalculate(coverage_path, calculated)
+        if amount_audit:
+            audit_report = audit_module.verify_audit(calculated)
+            audit_result = {key: audit_report.get(key) for key in ('status', 'verified', 'blocking', 'counts', 'warnings')}
+            if audit_report.get('blocking') or audit_report.get('verified') is not True:
+                raise ValueError('金额对账未通过；主表保留在未发布状态，请核对交付审计结果')
         # Persist candidate inside runtime; company journal controls publication.
         import shutil
         candidate = Path(runtime)/'delivery-candidate.xlsx'
         shutil.copyfile(calculated,candidate)
         return {'review':review,'coverage':coverage,
-                'audit': {'status':'not_performed','verified':None,'blocking':None,
-                          'reason':'user_selected_lean_validation'},
-                'validation_profile':'lean', 'recalculation':result,'candidate':str(candidate)}
+                'audit': audit_result,
+                'amount_audit_requested': bool(amount_audit),
+                'audit_reason': 'explicit_amount_audit' if amount_audit else 'amount_audit_not_requested',
+                'validation_profile':'audited' if amount_audit else 'lean',
+                'recalculation':result,'candidate':str(candidate)}

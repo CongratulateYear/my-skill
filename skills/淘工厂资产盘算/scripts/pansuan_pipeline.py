@@ -316,6 +316,8 @@ def main(argv=None) -> int:
     p.add_argument("--erp-bridge-url", help="旧桥已停用；不接受自定义桥地址")
     p.add_argument('--fine-product-source', choices=['taogongchang','jushuitan'], default='taogongchang',
                    help='罚款商品信息来源：默认淘工厂；仅明确指定jushuitan才使用聚水潭')
+    p.add_argument('--amount-audit', action='store_true',
+                   help='full模式交付前生成并验证金额对账与来源追溯页')
     p.add_argument('--heartbeat-interval', type=float, default=60.0,
                    help='stderr安全进度心跳间隔秒数，须为有限正数（默认60；阶段切换立即报告）')
     p.add_argument('--erp-scope-approval-file', type=Path,

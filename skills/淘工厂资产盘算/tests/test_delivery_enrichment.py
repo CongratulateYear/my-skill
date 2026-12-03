@@ -55,7 +55,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(events,['delivery_review','delivery_coverage'])
             self.assertTrue((root/'delivery-candidate.xlsx').exists())
             self.assertEqual(result['validation_profile'],'lean')
-            self.assertEqual(result['audit']['status'],'not_performed')
+            self.assertEqual(result['audit']['status'],'not_requested')
             self.assertIsNone(result['audit']['verified'])
 
     def test_lean_cache_failure_never_publishes(self):
@@ -151,7 +151,8 @@ class DeliveryTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 result = d.recalculate(Path(td)/'input.xlsx',Path(td)/'out.xlsx',progress=events.append)
         self.assertEqual(events[0],'delivery_engine')
-        self.assertEqual(events[1],('engine',{'check':True,'timeout':600}))
+        self.assertEqual(events[1],('engine',{'check':False,'capture_output':True,'text':True,
+                                               'encoding':'utf-8','errors':'replace','timeout':600}))
         self.assertEqual(events[2:],['delivery_cache_transfer','transfer'])
         self.assertEqual(result['cache_transfer'],{'formula_caches':1})
         self.assertTrue(result['ok'])

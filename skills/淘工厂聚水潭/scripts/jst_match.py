@@ -127,6 +127,24 @@ def extract_order_ids(path, sheet=None):
         wb.close()
 
 
+def inspect_fine_quality(path, sheet=None):
+    """Return bounded preflight counts before any product lookup mutates the file."""
+    wb = load_workbook(path, data_only=False)
+    try:
+        ws, header, cols = _select(wb, [FINE_ID], sheet, '处罚数据')
+        total_rows = no_order_id_rows = 0
+        for row in ws.iter_rows(min_row=header + 1):
+            if all(_empty(cell.value) for cell in row):
+                continue
+            total_rows += 1
+            if not _ids(row[cols[0] - 1]):
+                no_order_id_rows += 1
+        return {'total_rows': total_rows, 'no_order_id_rows': no_order_id_rows,
+                'status': 'warning' if no_order_id_rows else 'ready'}
+    finally:
+        wb.close()
+
+
 def _product_text(cell):
     value = cell.value
     if cell.data_type in ('f', 'e') or isinstance(value, bool):

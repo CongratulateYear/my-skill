@@ -70,6 +70,7 @@ python3 skills/淘工厂资产盘算/scripts/pansuan_pipeline.py --company-name 
 - `--mode export --module 罚款`：只导罚款并执行适用的ERP回填。
 - `--batch-folder "批次目录"`：多公司共用一次确定的批次目录，逐家串行执行。
 - `--resume`：同公司、日期、模式和输出位置续跑；导出完成后ERP失败，不重导已完成账单。
+- `--amount-audit`：full 模式交付前生成并验证「金额对账」与「对账来源明细」；差额异常阻断发布，默认关闭。
 - `--dry-run`：只显示计划，不登录、不联网导出、不写文件。
 - `--erp-transport`、`--erp-browser`、`--erp-bridge-url`：独立配置ERP会话；ERP桥8901与淘工厂桥8899分离。仅用户明确指定ERP公司时使用 `--erp-expect-company`。
 

@@ -19,6 +19,7 @@ VALUES = {'--mode', '--module', '--order-pay-start', '--order-pay-end',
           '--batch-folder', '--output-dir', '--login-wait', '--browser', '--transport',
           '--erp-transport', '--erp-browser', '--erp-expect-company', '--fine-product-source', '--heartbeat-interval'}
 FLAGS = {'--resume', '--dry-run', '--record-logout', '--erp-proven-partner-consent'}
+FLAGS.add('--amount-audit')
 RECOVERY = {'--recover-hosting-task-id', '--erp-scope-approval-file'}
 
 
@@ -70,6 +71,8 @@ def binding(companies, options):
         '--login-wait', '--heartbeat-interval', '--browser', '--transport',
         '--erp-browser', '--erp-transport'}}
     immutable['--erp-proven-partner-consent'] = '--erp-proven-partner-consent' in options
+    if '--amount-audit' in options:
+        immutable['--amount-audit'] = True
     return {'version': 1, 'companies': companies, 'inputs': immutable}
 
 

@@ -25,6 +25,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -47,6 +49,8 @@ HOSTING_REFERER = (
 )
 HOSTING_POLL_SECONDS = 5
 HOSTING_MAX_POLLS = 10
+NETWORK_RETRY_LIMIT = 3
+NETWORK_RETRY_BACKOFF = (1, 2, 4)
 RULES_CENTER_PATH = "/ds/api/v1/rules-center/pageList"
 RULES_CENTER_REFERER = (
     "https://tgc.tmall.com/ds/page/supplier/rules-center"
@@ -523,6 +527,73 @@ class AuthenticationError(RuntimeError):
     """The copied browser session is no longer authorized."""
 
 
+LAST_REQUEST_DIAGNOSTIC: dict[str, Any] = {}
+
+
+def _transient_network_reason(exc: BaseException) -> str | None:
+    """Return a bounded diagnostic code for retryable transport failures."""
+    if isinstance(exc, HTTPError):
+        return None
+    reason = str(getattr(exc, "reason", exc)).lower()
+    if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in reason:
+        return "timeout"
+    if isinstance(exc, ssl.SSLError) or "ssl" in reason or "unexpected_eof" in reason or "eof occurred" in reason:
+        return "tls_eof"
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError)) or "connection reset" in reason:
+        return "connection_reset"
+    if isinstance(exc, ConnectionError) or "temporarily unavailable" in reason:
+        return "connection_unavailable"
+    return None
+
+
+def _read_response_bytes(opener: Any, request: Request, timeout: int, *, retry: bool) -> tuple[Any, bytes]:
+    """Read one response with retries only for idempotent requests."""
+    global LAST_REQUEST_DIAGNOSTIC
+    attempts = 0
+    while True:
+        try:
+            response = opener.open(request, timeout=timeout)
+            try:
+                return response, response.read()
+            finally:
+                response.close()
+        except HTTPError:
+            raise
+        except Exception as exc:
+            reason = _transient_network_reason(exc)
+            if not retry or reason is None or attempts >= NETWORK_RETRY_LIMIT:
+                raise
+            attempts += 1
+            LAST_REQUEST_DIAGNOSTIC = {
+                "retry_count": attempts,
+                "retry_limit": NETWORK_RETRY_LIMIT,
+                "reason_code": reason,
+            }
+            time.sleep(NETWORK_RETRY_BACKOFF[attempts - 1])
+
+
+def _open_download(opener: Any, request: Request, timeout: int) -> Any:
+    """Open a signed download URL with bounded retries."""
+    global LAST_REQUEST_DIAGNOSTIC
+    attempts = 0
+    while True:
+        try:
+            return opener.open(request, timeout=timeout)
+        except HTTPError:
+            raise
+        except Exception as exc:
+            reason = _transient_network_reason(exc)
+            if reason is None or attempts >= NETWORK_RETRY_LIMIT:
+                raise
+            attempts += 1
+            LAST_REQUEST_DIAGNOSTIC = {
+                "retry_count": attempts,
+                "retry_limit": NETWORK_RETRY_LIMIT,
+                "reason_code": reason,
+            }
+            time.sleep(NETWORK_RETRY_BACKOFF[attempts - 1])
+
+
 def is_auth_failure(value: Any) -> bool:
     text = json.dumps(value, ensure_ascii=False).lower()
     return any(token in text for token in (
@@ -530,7 +601,12 @@ def is_auth_failure(value: Any) -> bool:
         "未登录", "请登录", "登录失效", "登录过期", "鉴权失败", "无权限", '"401"',
     ))
 
-def post(session: Any, url: str, headers: dict[str, str], payload: dict[str, Any]) -> tuple[Any, Any]:
+def post(session: Any, url: str, headers: dict[str, str], payload: dict[str, Any], *, retry: bool | None = None) -> tuple[Any, Any]:
+    if retry is None:
+        retry = any(path in url for path in (
+            "/bill/queryBillDetail", "/task/pageListDownloadTask",
+            "/download/pageQueryDownloadTask", "/download/getDownloadUrl",
+            "/rules-center/pageList"))
     request_headers = {key: value for key, value in headers.items() if key.lower() not in {"content-length", "host"}}
     request_headers.setdefault("content-type", "application/json")
     request = Request(
@@ -540,8 +616,7 @@ def post(session: Any, url: str, headers: dict[str, str], payload: dict[str, Any
         method="POST",
     )
     try:
-        response = session.open(request, timeout=180)
-        raw = response.read()
+        response, raw = _read_response_bytes(session, request, 180, retry=retry)
     except HTTPError as exc:
         raw = exc.read()
         try:
@@ -562,15 +637,14 @@ def post(session: Any, url: str, headers: dict[str, str], payload: dict[str, Any
     return response, data
 
 
-def get_json(session: Any, url: str, headers: dict[str, str]) -> Any:
+def get_json(session: Any, url: str, headers: dict[str, str], *, retry: bool = False) -> Any:
     request_headers = {
         key: value for key, value in headers.items()
         if key.lower() not in {"content-length", "host", "content-type"}
     }
     request = Request(url, headers=request_headers, method="GET")
     try:
-        response = session.open(request, timeout=180)
-        raw = response.read()
+        response, raw = _read_response_bytes(session, request, 180, retry=retry)
     except HTTPError as exc:
         raw = exc.read()
         try:
@@ -882,7 +956,7 @@ def download_and_extract(
     request = Request(url, headers={"user-agent": "Mozilla/5.0"})
     opener = session if session is not None else build_opener()
     try:
-        response = opener.open(request, timeout=300)
+        response = _open_download(opener, request, 300)
     except HTTPError as exc:
         raise RuntimeError(f"下载文件失败：HTTP {exc.code}") from exc
     with response:
@@ -1529,6 +1603,7 @@ def execute_export_module(
     """Hosting download-task chain for 所有商品效果数据导出."""
     module = MODULES[module_key]
     print(f"\n=== {module['name']}（{module_key}）===")
+    _set_operation(args, module_key, 'create_task')
     pair = date_filters["orderPayTime"]
     headers = {**base_headers, "referer": HOSTING_REFERER}
     create_query = urlencode({
@@ -1541,6 +1616,7 @@ def execute_export_module(
         args, module_key, date_filters, session, headers,
         lambda: get_json(session, f"{HOSTING_BASE}/task/createDownloadTask?{create_query}", headers),
     )
+    _set_operation(args, module_key, 'poll_task', created_task_id)
     print(f"导出任务：{created_task_id}")
     time.sleep(HOSTING_POLL_SECONDS)
 
@@ -1571,6 +1647,7 @@ def execute_export_module(
     file_url = hosting_file_url(record)
     if not file_url:
         raise RuntimeError("任务已 FINISHED，但对应任务记录中没有 fileUrl")
+    _set_operation(args, module_key, 'download', task_id)
     target_dir = module_output_dir(args.output_dir.expanduser().resolve(), module_key, date_filters, multi)
     saved, extracted = download_and_extract(file_url, target_dir, task_id, session)
     print("最终状态：FINISHED")
@@ -1630,6 +1707,7 @@ def execute_rules_center_module(
     module = MODULES[module_key]
     pair = date_filters["orderPayTime"]
     print(f"\n=== {module['name']}（{module_key}）===")
+    _set_operation(args, module_key, 'query')
     print(f"处罚时间范围：{pair['start']} ~ {pair['end']}")
     headers = {**base_headers, "referer": RULES_CENTER_REFERER}
     url = f"https://tgc.tmall.com{RULES_CENTER_PATH}"
@@ -1689,6 +1767,16 @@ def execute_rules_center_module(
     }
 
 
+def _set_operation(args: argparse.Namespace, module_key: str, operation: str, task_id: Any = None) -> None:
+    """Keep a small sanitized operation context for failure summaries."""
+    global LAST_REQUEST_DIAGNOSTIC
+    LAST_REQUEST_DIAGNOSTIC = {}
+    context = {'module': module_key, 'operation': operation}
+    if isinstance(task_id, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', task_id):
+        context['task_id'] = task_id
+    args._operation_context = context
+
+
 def execute_module(
     args: argparse.Namespace,
     session: Any,
@@ -1699,6 +1787,7 @@ def execute_module(
     recalculate: bool,
     multi: bool,
 ) -> dict[str, Any]:
+    _set_operation(args, module_key, 'start')
     module = MODULES[module_key]
     if module.get("api_style") == "hosting":
         return execute_export_module(
@@ -1748,6 +1837,7 @@ def execute_module(
         args, module_key, date_filters, total,
         lambda: post(session, f"{BASE}/download/download", headers, create_payload)[1],
     ))
+    _set_operation(args, module_key, 'poll_task', task_id)
     print(f"已创建下载任务：{task_id}")
 
     center_referer = f"https://tgc.tmall.com/ds/page/supplier/download-service-center-next?taskId={task_id}&c2mNavigatorShellPage=7&c2mNavigatorPageOpener=0"
@@ -1771,6 +1861,7 @@ def execute_module(
     urls = find_urls(download_response)
     if not urls:
         raise RuntimeError("任务成功但没有找到下载地址")
+    _set_operation(args, module_key, 'download', task_id)
     target_dir = module_output_dir(args.output_dir.expanduser().resolve(), module_key, date_filters, multi)
     saved, extracted = download_and_extract(urls[0], target_dir, task_id, session)
     print("最终状态：SUCCEED")
@@ -2007,6 +2098,15 @@ def main() -> int:
         except Exception as exc:
             state["failedModule"] = module_key
             state["failure"] = safe_summary(str(exc))
+            context = dict(getattr(args, '_operation_context', {}) or {})
+            context.setdefault('module', module_key)
+            context['error_type'] = type(exc).__name__
+            retry_diagnostic = dict(LAST_REQUEST_DIAGNOSTIC or {})
+            if retry_diagnostic:
+                context['retry_count'] = retry_diagnostic.get('retry_count', 0)
+                context['retry_limit'] = retry_diagnostic.get('retry_limit', NETWORK_RETRY_LIMIT)
+                context['retry_reason_code'] = retry_diagnostic.get('reason_code')
+            state['failureDetails'] = context
             save_state(state_file, state)
             finished = ", ".join(MODULES[key]["name"] for key in state["completedModules"]) or "无"
             print(f"已完成模块已保留：{finished}", file=sys.stderr)
@@ -2017,6 +2117,7 @@ def main() -> int:
         state["results"][module_key] = result
         state.pop("failedModule", None)
         state.pop("failure", None)
+        state.pop("failureDetails", None)
         save_state(state_file, state)
         return result
 

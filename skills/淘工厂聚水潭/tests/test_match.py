@@ -82,6 +82,17 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(str(next(iter(wb['保留页'].merged_cells.ranges))), 'B2:C2')
         wb.close()
 
+    def test_fine_quality_preflight_counts_missing_order_ids_without_mutation(self):
+        self.fixtures(fine_rows=[
+            ['主订单编号', '商品标题', '商品id'],
+            ['123', None, None],
+            [None, '待核查商品', None],
+        ])
+        before = self.fine.read_bytes()
+        self.assertEqual(m.inspect_fine_quality(self.fine),
+                         {'total_rows': 2, 'no_order_id_rows': 1, 'status': 'warning'})
+        self.assertEqual(self.fine.read_bytes(), before)
+
     def test_unique_erp_overwrites_both_nonempty_authoritatively(self):
         self.fixtures(fine_rows=[['主订单编号', '商品标题', '商品id'],
                                 ['1', '原商品名', '原商品id']],

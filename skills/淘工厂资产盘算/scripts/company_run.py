@@ -118,6 +118,24 @@ def valid_erp_outputs(report):
                for path, sha in outputs.items())
 
 
+def export_failure_evidence(state_root, canonical_module):
+    """Read bounded failure context from the current export state only."""
+    work = Path(state_root) / ('.work-' + str(canonical_module))
+    states = list(work.glob('*.asset-inventory-state.json')) if work.is_dir() else []
+    if len(states) != 1:
+        return None
+    try:
+        state = json.loads(states[0].read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    details = state.get('failureDetails')
+    if not isinstance(details, dict):
+        return None
+    allowed = ('module', 'operation', 'task_id', 'error_type', 'retry_count',
+               'retry_limit', 'retry_reason_code')
+    return {key: details[key] for key in allowed if key in details}
+
+
 def save(path, value):
     temp = path.with_name(path.name + '.tmp-' + uuid.uuid4().hex)
     with temp.open('x', encoding='utf-8') as stream:
@@ -335,6 +353,10 @@ def delivery_summary(journal, folder, main_workbook=None):
                 if isinstance(values, dict) else None)
 
     audit = delivery.get('audit') or {}
+    recalculation = check(delivery.get('recalculation'))
+    font_diagnostics = (delivery.get('recalculation') or {}).get('font_diagnostics')
+    if isinstance(font_diagnostics, dict):
+        recalculation['font_diagnostics'] = font_diagnostics
     row_counts = matching.get('counts') or {}
     review_keys = ('unmatched', 'ambiguous', 'invalid', 'conflict')
     def row_total(keys):
@@ -381,6 +403,7 @@ def delivery_summary(journal, folder, main_workbook=None):
         'mode': identity.get('mode'), 'main_workbook': None if export_only else (str(main_workbook) if main_workbook else None),
         'source_directory': str(folder),
         'modules': {'total': len(MODULES), 'counts': counts, 'basis': 'receipt'},
+        'export_failure': journal.get('export_failure'),
         **({'fine_product_lookup': journal['tgc_product_lookup']} if 'tgc_product_lookup' in journal else {}),
         'punishment_matching': {
             'status': erp.get('matching_status', 'unknown'), 'skipped': erp.get('skipped'),
@@ -391,12 +414,13 @@ def delivery_summary(journal, folder, main_workbook=None):
             'review_amount': matching.get('review_amount'),
             'review_amount_known_rows': matching.get('review_amount_known_rows'),
             'review_amount_unknown_rows': matching.get('review_amount_unknown_rows')},
-        'recalculation': check(delivery.get('recalculation')),
+        'recalculation': recalculation,
         'structural_validation': check(journal.get('validation')),
         'amount_audit': {'status': 'not_applicable' if export_only else audit.get('status', 'unknown'),
                          'verified': None if export_only else audit.get('verified'),
                          'blocking': None if export_only else audit.get('blocking'),
                          'counts': None if export_only else audit.get('counts')},
+        'fine_data_quality': journal.get('fine_data_quality'),
     }
 
 
@@ -471,6 +495,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
     identity = {'company': args.company_name, 'module': args.module,
                 'erp_expect_company': getattr(args, 'erp_expect_company', None),
                 'fine_product_source': getattr(args, 'fine_product_source', 'taogongchang'),
+                'amount_audit': bool(getattr(args, 'amount_audit', False)),
                 'dates': {key: getattr(args, key) for key in
                           ('order_pay_start','order_pay_end','write_off_start','write_off_end')},
                 'mode': args.mode, 'merge_command': merge_cmd}
@@ -490,6 +515,8 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 raise ValueError('已有公司运行记录；请用 --resume 或新批次目录，不覆盖旧成果')
             journal = json.loads(journal_path.read_text(encoding='utf-8'))
             old_identity = journal.get('identity') or {}
+            if 'amount_audit' not in old_identity:
+                old_identity = {**old_identity, 'amount_audit': False}
             # --no-recalculate only removes duplicate pre-delivery engine execution;
             # tolerate this explicit version migration without changing business inputs.
             compatible_identity = dict(old_identity)
@@ -534,6 +561,10 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                     command.append('--resume')
                 rc = progress.call('export', run, command + ['--state-dir', str(state_root), '--result-file', str(receipt_path), '--run-id', journal['run_id']])
                 if rc:
+                    failure = export_failure_evidence(state_root, args.canonical_module)
+                    if failure:
+                        journal['export_failure'] = failure
+                        save(journal_path, journal)
                     diagnostic = getattr(run, 'last_diagnostic', {})
                     # Only the child's sanitized service evidence can establish a
                     # login handoff; uncertain task recovery remains untouched.
@@ -578,6 +609,20 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 fine = folder/fine_names[0]
                 jst_script = resolve('淘工厂聚水潭','taogongchang-jushuitan','jushuitan.py')
                 matcher = load_module(jst_script.with_name('jst_match.py'), 'chain_match')
+                inspect_quality = getattr(matcher, 'inspect_fine_quality', None)
+                quality = (inspect_quality(fine) if inspect_quality else
+                           {'total_rows': None, 'no_order_id_rows': None, 'status': 'unavailable'})
+                journal['fine_data_quality'] = {
+                    **quality, 'phase': 'pre_lookup', 'company': args.company_name,
+                }
+                save(journal_path, journal)
+                if quality.get('no_order_id_rows', 0):
+                    print(json.dumps({'fine_data_quality': {
+                        'company': args.company_name,
+                        'total_rows': quality['total_rows'],
+                        'no_order_id_rows': quality['no_order_id_rows'],
+                        'action': '保留原商品字段并列入待核查',
+                    }}, ensure_ascii=False), file=sys.stderr, flush=True)
                 ids = progress.call('fine_verification', matcher.extract_order_ids, fine)
                 enrichment_mode = getattr(args, 'fine_product_source', 'taogongchang')
                 draft_ids = []
@@ -628,6 +673,15 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                             journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
                             journal['tgc_product_lookup'] = {'status':'completed','updated_cells':result['updated_cells'],
                                 'review_rows':result['review_rows'], 'source':'taogongchang'}
+                            journal['fine_data_quality'] = {
+                                **journal.get('fine_data_quality', {}),
+                                'phase': 'completed',
+                                'review_rows': result.get('review_rows'),
+                                'reason_counts': result.get('reason_counts'),
+                                'review_amount': result.get('review_amount'),
+                                'review_amount_known_rows': result.get('review_amount_known_rows'),
+                                'review_amount_unknown_rows': result.get('review_amount_unknown_rows'),
+                            }
                             journal['hashes'][fine.name] = digest(fine)
                             journal['erp'] = {'skipped':'taogongchang_selected', 'execution_status':'skipped',
                                 'matching_status':'needs_review' if result['review_rows'] else 'complete_match',
@@ -771,7 +825,8 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 journal['validation'] = progress.call('inventory_validation', validation.validate_inventory, output,args.company_name,folder,template)
                 enrichment = load_module(Path(__file__).with_name('delivery_enrichment.py'), 'delivery_enrichment')
                 journal['delivery'] = progress.call('delivery_recalculation', enrichment.enrich, output, journal.get('erp'),
-                    folder/fine_names[0] if fine_names else None, state_root, receipt=receipt, progress=progress.set_stage)
+                    folder/fine_names[0] if fine_names else None, state_root, receipt=receipt,
+                    progress=progress.set_stage, amount_audit=getattr(args, 'amount_audit', False))
                 journal['candidate_sha256'] = digest(journal['delivery']['candidate'])
                 journal['stage'] = 'delivery_prepared'; save(journal_path, journal)
             if journal['stage'] == 'delivery_prepared':
