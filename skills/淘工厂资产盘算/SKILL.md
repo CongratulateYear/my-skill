@@ -117,7 +117,7 @@ Unix 继续使用 `python3 <skills-root>/淘工厂资产盘算/scripts/pansuan_p
 2. 在自己的Magpie标签检查登录；若已有会话，先真实退出。按登录skill登录用户提供的首家公司，并通过服务端`check_session`。
 3. 以本地`--dry-run`校验全部参数；首次正式运行多公司命令时，首家公司应可直接进入业务流程，不应要求额外`--record-logout`。若脚本仍返回`switch_logout_required`，停止并修复脚本实现/测试，不要执行登出后重新登录作为绕行。
 
-说明：当前 `scripts/serial_batch.py` 若尚未与本协议一致，首次批次运行可能仍触发旧门禁；在修复并验证之前不得声称已消除重复登录。后续公司切换仍按前述恢复协议执行。
+说明：`scripts/serial_batch.py` 已按本协议实现，登出检查点只对第二家及之后的公司生效，首家公司不会返回 `switch_logout_required`。后续公司切换仍按前述恢复协议执行。
 
 ## 5.2 恢复协议：交接不等于失败
 
@@ -127,7 +127,8 @@ Unix 继续使用 `python3 <skills-root>/淘工厂资产盘算/scripts/pansuan_p
 - **agent可恢复（awaiting_agent）**：本公司会话失效或需要检查扩展/ERP页面。立即按相应登录skill在自己新建页判断并恢复（未登录直接登录，存在任何登录信息先退出再登录）；新scope服务端验证登录态，原批次续跑。Python只输出恢复交接，不读取凭据、不直接控制Magpie，也不自动提交验证码。
 - **用户待处理（awaiting_user）**：实际缺少凭据、验证码/短信/滑块、权限不足、ERP额外范围待批准。只问一次，记录非敏感缺失项及公司/批次/job id；无新输入或新证据不得重复催问、重启。等待不记业务失败。
 - 导出轮询、任务查询和下载遇到可识别的瞬时 TLS/连接/超时错误时，下载内核最多退避重试三次；创建任务请求不自动重试。状态文件记录失败模块、操作阶段、任务编号摘要和重试次数，续跑继续使用已持久化任务。
-- **真实失败（failed）**：损坏、外部修改、范围异常、结构或公式验收失败、身份绑定冲突。保留现场并停止，不删锁/状态，不绕过校验。
+- **回填阶段会话失效**：导出结束后的罚款商品查询若取不到会话或服务端判定已失效（长导出超过内存Cookie上限时常见），返回 `awaiting_agent`（退出码3，原因 `session_expired` / `session_unverified`），阶段停在已导出。按登录skill恢复后原命令 `--resume`，只续做回填及后续，不重导账单；同因再次失败转为failed。
+- **真实失败（failed）**：损坏、外部修改、范围异常、结构或公式验收失败、身份绑定冲突。保留现场并停止，不删锁/状态，不绕过校验。失败摘要的 `summary.error_code` 给出固定枚举的停止原因（不含路径或业务值），按 `references/error-codes.md` 对照处理；`reason` 字段保持原有笼统取值以兼容旧调用方。
 - **完成且有待核查**：执行完成；匹配状态另报，不当作失败或盲目重试理由。
 
 一次恢复后仍同因失败须停下诊断，不循环换号或重填密码。ERP恢复不重导已完成账单；重算恢复不重建ERP或手工重合并；完成后续跑只核验已有成果，不升级旧主表。
@@ -159,5 +160,6 @@ Unix 继续使用 `python3 <skills-root>/淘工厂资产盘算/scripts/pansuan_p
 
 - `references/skill-ownership-and-tests.md`：组件单一来源、恢复与离线验收矩阵。
 - `references/runtime-and-recovery.md`：内部状态、原子发布与中断边界。
+- `references/error-codes.md`：失败摘要 `error_code` 对照表与处理方向。
 - `references/delivery-audit-provenance.md`：历史金额对账依据，不代表当前执行。
 - `PIPELINE_PROGRESS.md`：进度事件与测试约定。

@@ -26,13 +26,24 @@ PROGRESS_STAGES = frozenset({
 })
 
 
+class PipelineError(ValueError):
+    """A stop with a fixed, value-free code that is safe to show in summaries.
+
+    The message stays local (it may name paths); only ``code`` leaves the process.
+    """
+
+    def __init__(self, code, message=''):
+        super().__init__(message or code)
+        self.code = code
+
+
 class Progress:
     """Only fixed stage names and timings leave this reporter; never business inputs."""
 
     def __init__(self, interval=60.0):
         self.interval = float(interval)
         if not math.isfinite(self.interval) or self.interval <= 0:
-            raise ValueError('heartbeat interval must be finite and greater than zero')
+            raise PipelineError('heartbeat_interval_invalid', 'heartbeat interval must be finite and greater than zero')
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._stage = 'initializing'
@@ -57,7 +68,7 @@ class Progress:
 
     def set_stage(self, stage):
         if stage not in PROGRESS_STAGES:
-            raise ValueError('unknown progress stage')
+            raise PipelineError('progress_stage_unknown', 'unknown progress stage')
         with self._lock:
             if stage == self._stage:
                 return  # Repeated observation must not reset elapsed time.
@@ -173,7 +184,7 @@ def hosting_recovery(args, state_root, ownership):
     explicit_id = getattr(args, 'recover_hosting_task_id', None)
     if len(states) != 1:
         if explicit_id is not None:
-            raise ValueError('hosting recovery requires unique current export state')
+            raise PipelineError('hosting_recovery_state_not_unique', 'hosting recovery requires unique current export state')
         return True
     path = states[0]
     original = path.read_bytes()
@@ -182,12 +193,12 @@ def hosting_recovery(args, state_root, ownership):
     uncertain = isinstance(entry, dict) and entry.get('phase') == 'creating'
     if not uncertain:
         if explicit_id is not None:
-            raise ValueError('explicit hosting recovery requires uncertain creating state')
+            raise PipelineError('hosting_recovery_not_uncertain', 'explicit hosting recovery requires uncertain creating state')
         return True
     expected_dates = {'orderPayTime': {'start': args.order_pay_start, 'end': args.order_pay_end}}
     if (state.get('scope') != args.canonical_module or state.get('shopName') != args.company_name
             or state.get('expectedCompany') != args.company_name or entry.get('dates') != expected_dates):
-        raise ValueError('hosting recovery company/scope/dates mismatch')
+        raise PipelineError('hosting_recovery_identity_mismatch', 'hosting recovery company/scope/dates mismatch')
     if (explicit_id is None and entry.get('hostingFallbackAllowed') is True
             and isinstance(entry.get('hostingSnapshotTaskIds'), list)):
         # The downloader validates digest/time/snapshot and the unique remote
@@ -467,12 +478,12 @@ def record_handoff(journal, journal_path, service, diagnostic):
 def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve):
     if (getattr(args, 'recover_hosting_legacy_mtime', False) and
             getattr(args, 'recover_hosting_task_id', None) is None):
-        raise ValueError('legacy mtime opt-in requires explicit hosting recovery task ID')
+        raise PipelineError('hosting_legacy_mtime_requires_task_id', 'legacy mtime opt-in requires explicit hosting recovery task ID')
     if (getattr(args, 'recover_hosting_task_id', None) is not None or
             getattr(args, 'recover_hosting_legacy_mtime', False)) and not args.resume:
-        raise ValueError('hosting recovery requires explicit --resume')
+        raise PipelineError('hosting_recovery_requires_resume', 'hosting recovery requires explicit --resume')
     if getattr(args, 'erp_scope_approval_file', None) and not args.resume:
-        raise ValueError('ERP范围授权只能显式 --resume 使用')
+        raise PipelineError('erp_scope_approval_requires_resume', 'ERP范围授权只能显式 --resume 使用')
     with Progress(getattr(args, 'heartbeat_interval', 60.0)) as progress:
         progress.handoff = None
         result = _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress)
@@ -504,7 +515,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
     legacy = [folder / name for name in ('.company-run.json', '.company-run.lock',
               '.export-result.json', '.erp-result.json', '.work-' + args.canonical_module)]
     if any(path.exists() or path.is_symlink() for path in legacy):
-        raise ValueError('检测到旧版目录内运行状态；请核实并迁移完整状态或使用新批次，不自动重建任务')
+        raise PipelineError('legacy_in_folder_state', '检测到旧版目录内运行状态；请核实并迁移完整状态或使用新批次，不自动重建任务')
     state_root.mkdir(parents=True, exist_ok=True)
     journal_path = state_root / '.company-run.json'
     folder.mkdir(parents=True, exist_ok=True)
@@ -512,7 +523,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
         progress.set_stage('resume_verification')
         if journal_path.exists():
             if not args.resume:
-                raise ValueError('已有公司运行记录；请用 --resume 或新批次目录，不覆盖旧成果')
+                raise PipelineError('journal_exists_resume_required', '已有公司运行记录；请用 --resume 或新批次目录，不覆盖旧成果')
             journal = json.loads(journal_path.read_text(encoding='utf-8'))
             old_identity = journal.get('identity') or {}
             if 'amount_audit' not in old_identity:
@@ -526,15 +537,15 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             if isinstance(comparison.get('merge_command'),list):
                 comparison['merge_command'] = [x for x in comparison['merge_command'] if x != '--no-recalculate']
             if compatible_identity != comparison or journal.get('version') != 1:
-                raise ValueError('续跑公司/日期/模式/输出位置不符')
+                raise PipelineError('resume_identity_mismatch', '续跑公司/日期/模式/输出位置不符')
         else:
             if any(folder.glob('*.xlsx')):
-                raise ValueError('目录含旧账单但无公司运行记录；请使用新批次，不推断本次完成')
+                raise PipelineError('folder_has_files_without_journal', '目录含旧账单但无公司运行记录；请使用新批次，不推断本次完成')
             journal = {'version': 1, 'identity': identity, 'run_id': uuid.uuid4().hex,
                        'stage': 'new'}
             save(journal_path, journal)
         if getattr(args, 'recover_hosting_task_id', None) is not None and journal['stage'] != 'export_running':
-            raise ValueError('hosting recovery only valid while resuming export_running')
+            raise PipelineError('hosting_recovery_wrong_stage', 'hosting recovery only valid while resuming export_running')
         receipt_path = state_root / '.export-result.json'
         erp_result = state_root / '.erp-result.json'
         # Recover a publication that succeeded just before journal checkpoint.
@@ -545,7 +556,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 if candidate.get('run_id') == journal['run_id']:
                     receipt = candidate
             if receipt is not None and getattr(args, 'recover_hosting_task_id', None) is not None:
-                raise ValueError('export already published; hosting recovery not applicable')
+                raise PipelineError('hosting_recovery_already_published', 'export already published; hosting recovery not applicable')
             if receipt is None:
                 if args.resume and not hosting_recovery(args, state_root, ownership):
                     return 2
@@ -577,7 +588,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             if (receipt.get('run_id') != journal['run_id'] or receipt.get('company') != args.company_name
                     or receipt.get('folder') != str(folder.resolve())
                     or receipt.get('dates') != identity['dates']):
-                raise ValueError('本次发布凭证身份不符')
+                raise PipelineError('export_receipt_identity_mismatch', '本次发布凭证身份不符')
             journal['receipt'] = receipt
             journal['hashes'] = dict(receipt['files'])
             journal['stage'] = 'exported'; save(journal_path, journal)
@@ -586,26 +597,26 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
         if journal.get('erp_outputs'):
             for path, sha in journal['erp_outputs'].items():
                 if not Path(path).is_file() or digest(path) != sha:
-                    raise ValueError('已交付ERP分片已被外部更改：' + path)
+                    raise PipelineError('erp_output_modified', '已交付ERP分片已被外部更改：' + path)
         if {path.name for path in folder.glob('*.xlsx') if not path.name.startswith(('.', '~$'))} != set(journal['hashes']):
-            raise ValueError('公司输入目录出现非本次账单或缺少账单；不混入合并')
+            raise PipelineError('source_folder_file_set_mismatch', '公司输入目录出现非本次账单或缺少账单；不混入合并')
         fine_names = [name for name in receipt['files'] if name == '处罚数据.xlsx' or
                       name.startswith('处罚数据_') and name.endswith('.xlsx')]
         for name, sha in journal['hashes'].items():
             if Path(name).name != name:
-                raise ValueError('运行记录含不安全文件名')
+                raise PipelineError('journal_unsafe_filename', '运行记录含不安全文件名')
             # Only an interrupted ERP may legitimately have changed product cells.
             if journal['stage'] in ('erp_running', 'tgc_product_lookup_running') and name in fine_names:
                 continue
             if not (folder/name).is_file() or digest(folder/name) != sha:
-                raise ValueError('已完成阶段文件已被外部更改：' + name)
+                raise PipelineError('source_file_modified', '已完成阶段文件已被外部更改：' + name)
         validation = load_module(Path(__file__).with_name('inventory_validation.py'), 'inventory_validation')
         if journal['stage'] in ('exported', 'erp_running', 'tgc_product_lookup_running', 'tgc_lookup_done'):
             result = receipt.get('results', {}).get('punishment-data', {})
             # Missing/skip is not evidence of successful export.
             if result.get('status') == 'completed':
                 if len(fine_names) != 1:
-                    raise ValueError('本次罚款必须有唯一可核实Excel')
+                    raise PipelineError('fine_workbook_not_unique', '本次罚款必须有唯一可核实Excel')
                 fine = folder/fine_names[0]
                 jst_script = resolve('淘工厂聚水潭','taogongchang-jushuitan','jushuitan.py')
                 matcher = load_module(jst_script.with_name('jst_match.py'), 'chain_match')
@@ -646,7 +657,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                             journal.get('fine_snapshot') is not None and
                             validation.validate_fine(fine, journal['fine_snapshot']).get('ok') is True)
                         if digest(fine) != expected_fine_sha and not is_known_enrichment:
-                            raise ValueError('罚款已变化但无有效回填凭证；核实并恢复原文件后 --resume')
+                            raise PipelineError('fine_modified_without_lookup_proof', '罚款已变化但无有效回填凭证；核实并恢复原文件后 --resume')
                         if is_known_enrichment:
                             journal['tgc_product_lookup'] = {
                                 'status':'completed','recovered_from_validated_file':True,
@@ -660,9 +671,22 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                             if ids or draft_ids:
                                 tgc_session_path = resolve('淘工厂登录', 'taogongchang-login', 'tmall_session.py')
                                 tgc_session = load_module(tgc_session_path, 'fine_lookup_tgc_session')
-                                built = tgc_session.build_session(args.transport, args.browser)
-                                if not tgc_session.check_session(built['headers'], built['session']):
-                                    raise ValueError('淘工厂商品查询会话未通过服务端验证')
+                                # The export may outlive the in-memory cookie snapshot.
+                                # A lost session here is an agent handoff, not a failure:
+                                # the stage stays 'exported', so --resume re-enters this
+                                # lookup with a fresh scope and never re-exports bills.
+                                session_reason = None
+                                try:
+                                    built = tgc_session.build_session(args.transport, args.browser)
+                                    if not tgc_session.check_session(built['headers'], built['session']):
+                                        session_reason = 'session_expired'
+                                except (getattr(tgc_session, 'SessionError', RuntimeError), OSError):
+                                    session_reason = 'session_unverified'
+                                if session_reason:
+                                    progress.handoff = record_handoff(
+                                        journal, journal_path, 'taogongchang', {'reason': session_reason})
+                                    return 3
+                                journal.pop('recovery', None)
                                 journal['stage'] = 'tgc_product_lookup_running'; save(journal_path, journal)
                                 payloads = progress.call('fine_verification', lookup.fetch_pages, built['session'], ids, built['headers']) if ids else []
                                 products = lookup.map_order_products(ids, payloads)
@@ -714,7 +738,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                                 report = candidate
                         if report is None:
                             if digest(fine) != receipt['files'][fine.name]:
-                                raise ValueError('罚款商品字段已变化但无有效回填凭证；恢复原文件并 --resume')
+                                raise PipelineError('fine_modified_without_erp_proof', '罚款商品字段已变化但无有效回填凭证；恢复原文件并 --resume')
                             # Offline plan first; browser recovery belongs to the actual agent.
                             prepare = command[:]
                             result_index = prepare.index('--result-file')
@@ -779,7 +803,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                                 or proof.get('fine_after_sha256') != digest(fine)
                                 or proof.get('fine_before_sha256') != receipt['files'][fine.name]
                                 or not valid_erp_outputs(report)):
-                            raise ValueError('ERP结果凭证与本次文件不符；不进入合并')
+                            raise PipelineError('erp_receipt_mismatch', 'ERP结果凭证与本次文件不符；不进入合并')
                         journal['erp_outputs'] = proof['outputs_sha256']
                         journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
                         # Whitelist report fields; never persist network envelopes/URLs.
@@ -797,7 +821,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             settlement = args.settlement_date or f'{args.write_off_start}_{args.write_off_end}'
             planned_output = (args.output_dir.expanduser().resolve() if args.output_dir else folder.parent) / (args.company_name+'_'+settlement+'.xlsx')
             if planned_output.exists():
-                raise ValueError('合并前发现无已核实摘要的主表；可能合并中断或外部文件，停止以免覆盖，请核实恢复')
+                raise PipelineError('main_workbook_exists_before_merge', '合并前发现无已核实摘要的主表；可能合并中断或外部文件，停止以免覆盖，请核实恢复')
             journal['stage'] = 'merge_running'; save(journal_path,journal)
             rc = progress.call('merge', run, merge_cmd)
             if rc:
@@ -814,14 +838,14 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             if not template.exists():
                 candidates = list((merge_script.parent.parent).rglob('*.xlsx'))
                 if len(candidates) != 1:
-                    raise ValueError('无法唯一定位校验模板')
+                    raise PipelineError('validation_template_not_unique', '无法唯一定位校验模板')
                 template = candidates[0]
             if journal['stage'] == 'complete' and digest(output) != journal.get('main_sha256'):
-                raise ValueError('已交付主表已被外部更改；不自动覆盖')
+                raise PipelineError('main_workbook_modified', '已交付主表已被外部更改；不自动覆盖')
             if journal['stage'] == 'merged':
                 # Do not re-merge on engine failure; preserve the uncalculated main file.
                 if digest(output) != journal.get('merged_sha256'):
-                    raise ValueError('合并主表无有效摘要或已被外部更改；不自动覆盖')
+                    raise PipelineError('merged_workbook_modified', '合并主表无有效摘要或已被外部更改；不自动覆盖')
                 journal['validation'] = progress.call('inventory_validation', validation.validate_inventory, output,args.company_name,folder,template)
                 enrichment = load_module(Path(__file__).with_name('delivery_enrichment.py'), 'delivery_enrichment')
                 journal['delivery'] = progress.call('delivery_recalculation', enrichment.enrich, output, journal.get('erp'),
@@ -835,10 +859,10 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 current = digest(output)
                 if current != expected:
                     if current != journal['merged_sha256']:
-                        raise ValueError('发布前主表已被外部更改；不自动覆盖')
+                        raise PipelineError('main_workbook_modified_before_publish', '发布前主表已被外部更改；不自动覆盖')
                     candidate = Path(journal['delivery']['candidate'])
                     if digest(candidate) != expected:
-                        raise ValueError('重算候选文件已变化；拒绝发布')
+                        raise PipelineError('recalc_candidate_modified', '重算候选文件已变化；拒绝发布')
                     import tempfile, shutil
                     fd, name = tempfile.mkstemp(prefix='.delivery-',suffix='.xlsx',dir=output.parent)
                     os.close(fd)
@@ -846,14 +870,14 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                     try:
                         shutil.copyfile(candidate,temp)
                         if digest(output) != current:
-                            raise ValueError('发布时主表被外部更改')
+                            raise PipelineError('main_workbook_modified_during_publish', '发布时主表被外部更改')
                         os.replace(temp,output)
                     finally:
                         temp.unlink(missing_ok=True)
                 journal['main_sha256'] = expected
                 journal['stage'] = 'enriched'; save(journal_path, journal)
             if journal['stage'] == 'enriched' and digest(output) != journal.get('main_sha256'):
-                raise ValueError('重算后主表已被外部更改；不自动覆盖')
+                raise PipelineError('main_workbook_modified_after_recalc', '重算后主表已被外部更改；不自动覆盖')
             # Lean deliveries reuse the pre-enrichment inventory check: cache-only
             # transfer preserves its cells and publication verifies its exact hash.
             # Legacy/interrupted journals without that evidence still get one check.

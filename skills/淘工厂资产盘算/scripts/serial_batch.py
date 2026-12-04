@@ -8,7 +8,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
-from company_run import locked, save
+from company_run import locked, save, PipelineError
 from switch_session import probe
 from tgc_runtime import runtime_for
 from context_recovery import split_source_refs, source_record, load_context, recovery_plan, RUNTIME_OPTIONS
@@ -35,24 +35,24 @@ def parse(argv):
             continue
         if flag in VALUES | RECOVERY:
             if i + 1 >= len(argv):
-                raise ValueError('missing option value')
+                raise PipelineError('serial_option_value_missing', 'missing option value')
             options += [flag, argv[i + 1]]; i += 2
         elif flag in FLAGS or flag == '--recover-hosting-legacy-mtime':
             options.append(flag); i += 1
         else:
-            raise ValueError('unsupported serial option; credentials and fetch input are not accepted')
+            raise PipelineError('serial_option_unsupported', 'unsupported serial option; credentials and fetch input are not accepted')
     if not companies or len(set(companies)) != len(companies):
-        raise ValueError('ordered companies must be nonempty and unique')
+        raise PipelineError('serial_companies_invalid', 'ordered companies must be nonempty and unique')
     if len([x for x in options if x == '--batch-folder']) != 1:
-        raise ValueError('serial entry requires one fixed --batch-folder')
+        raise PipelineError('serial_batch_folder_required', 'serial entry requires one fixed --batch-folder')
     # Reject duplicate options rather than binding one value while executing another.
     keys = [x for x in options if x.startswith('--')]
     if len(keys) != len(set(keys)):
-        raise ValueError('duplicate serial option')
+        raise PipelineError('serial_option_duplicate', 'duplicate serial option')
     import re
     safe_names = [re.sub(r'[\\/:*?"<>|\s]+', '-', name.strip()) for name in companies]
     if len(set(safe_names)) != len(safe_names):
-        raise ValueError('company folder names collide')
+        raise PipelineError('serial_company_folder_collision', 'company folder names collide')
     return companies, options
 
 
@@ -111,7 +111,7 @@ def execute(argv, company_main):
     runtime_options = {key: options[options.index(key) + 1] for key in RUNTIME_OPTIONS if key in options}
     record_logout = '--record-logout' in options
     if record_logout and ('--resume' not in options or '--dry-run' in options):
-        raise ValueError('record logout requires a real serial resume')
+        raise PipelineError('record_logout_requires_resume', 'record logout requires a real serial resume')
     if '--resume' in options:
         stored = load_context(runtime_for(Path(bound['inputs']['--batch-folder'])) / 'serial-context.json', bound)
         for key, value in stored['runtime_options'].items():
@@ -122,7 +122,7 @@ def execute(argv, company_main):
         return options[options.index(flag) + 1] if flag in options else 'auto'
     browser, transport = option('--browser'), option('--transport')
     if len(companies) > 1 and transport == 'cookie':
-        raise ValueError('multi-company requires execution-scoped Playwright transport')
+        raise PipelineError('serial_transport_unsupported', 'multi-company requires execution-scoped Playwright transport')
     # Let the fixed entry validate every company's names/dates/dependencies first;
     # dry-run has no network, credentials, journals or directory writes.
     clean = [x for x in options if x not in ('--resume', '--record-logout')]
@@ -147,20 +147,20 @@ def execute(argv, company_main):
         context_file = root / 'serial-context.json'
         if manifest.exists():
             if '--resume' not in options or json.loads(manifest.read_text(encoding='utf-8')) != bound:
-                raise ValueError('serial resume requires identical ordered companies and inputs')
+                raise PipelineError('serial_resume_inputs_mismatch', 'serial resume requires identical ordered companies and inputs')
             stored_context = load_context(context_file, bound)
             stored_refs = stored_context['source_message_refs']
             if stored_refs and requested_refs and stored_refs != requested_refs:
-                raise ValueError('source message references conflict with this batch')
+                raise PipelineError('serial_source_ref_conflict', 'source message references conflict with this batch')
             refs = stored_refs or requested_refs
         elif '--resume' in options:
-            raise ValueError('no serial input binding; do not adopt an old batch')
+            raise PipelineError('serial_binding_missing', 'no serial input binding; do not adopt an old batch')
         else:
             batch = Path(bound['inputs']['--batch-folder'])
             if batch.exists() and any(batch.iterdir()):
-                raise ValueError('new serial run requires an empty batch')
+                raise PipelineError('serial_batch_not_empty', 'new serial run requires an empty batch')
             if any(company_paths(company, bound)[1].exists() for company in companies):
-                raise ValueError('new serial run cannot adopt an existing company journal')
+                raise PipelineError('serial_company_journal_exists', 'new serial run cannot adopt an existing company journal')
             refs = requested_refs
             # Store references first so a crash cannot lose them after input binding.
             if refs or runtime_options:
@@ -244,6 +244,6 @@ def execute(argv, company_main):
                 return handoff(results, companies, index + 1, 'planned_company_switch',
                                'inspect_own_magpie_tab_logout_if_signed_in_then_resume_with_record_logout', context)
         if record_logout:
-            raise ValueError('no pending company switch')
+            raise PipelineError('no_pending_company_switch', 'no pending company switch')
         print(json.dumps({'summary': {'execution_status': 'completed', 'companies': results}}, ensure_ascii=False))
         return 0

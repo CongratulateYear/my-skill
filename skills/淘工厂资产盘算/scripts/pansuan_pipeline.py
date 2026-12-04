@@ -62,7 +62,7 @@ def startup_preflight(company_folder, output_dir, *, merge_required):
     import os
     import tempfile
     from openpyxl import load_workbook
-    from company_run import load_module
+    from company_run import load_module, PipelineError
     from tgc_runtime import runtime_for
 
     erp = resolve_skill_script('淘工厂聚水潭', 'taogongchang-jushuitan', 'jushuitan.py')
@@ -80,19 +80,19 @@ def startup_preflight(company_folder, output_dir, *, merge_required):
                 node=None if 'TGC_RECALC_NODE' in os.environ else delivery.NODE,
                 cli=None if 'TGC_RECALC_CLI' in os.environ else delivery.CLI)
         except ValueError as exc:
-            raise ValueError(f'启动预检：依赖或模板缺失；{exc}') from exc
+            raise PipelineError('preflight_recalc_engine_missing', f'启动预检：依赖或模板缺失；{exc}') from exc
         required += list(engine)
         helpers = [SKILLS_ROOT / name / 'scripts' / 'recalc_cache.py'
                    for name in ('淘工厂合并', 'taogongchang-merge')]
         if not any(path.is_file() for path in helpers):
-            raise ValueError('启动预检：缺少公式缓存工具')
+            raise PipelineError('preflight_recalc_helper_missing', '启动预检：缺少公式缓存工具')
     if any(not Path(path).is_file() for path in required):
-        raise ValueError('启动预检：依赖或模板缺失')
+        raise PipelineError('preflight_dependency_missing', '启动预检：依赖或模板缺失')
     if merge_required:
         workbook = load_workbook(merge.PAN_SUAN_TEMPLATE, read_only=True)
         try:
             if not {'公司汇总', '所有商品效果数据导出'} <= set(workbook.sheetnames):
-                raise ValueError('启动预检：模板结构无效')
+                raise PipelineError('preflight_template_invalid', '启动预检：模板结构无效')
         finally:
             workbook.close()
     checked = set()
@@ -101,7 +101,7 @@ def startup_preflight(company_folder, output_dir, *, merge_required):
         while not ancestor.exists():
             ancestor = ancestor.parent
         if not ancestor.is_dir():
-            raise ValueError('启动预检：目标祖先不是目录')
+            raise PipelineError('preflight_destination_invalid', '启动预检：目标祖先不是目录')
         if ancestor not in checked:
             with tempfile.TemporaryFile(prefix='.tgc-preflight-', dir=ancestor) as probe:
                 probe.write(b'preflight')
@@ -120,6 +120,23 @@ def _safe_path(value, basename=None):
 def _safe_code(value):
     return (isinstance(value, str) and bool(re.fullmatch(r'[a-z][a-z0-9_-]{0,79}', value))
             and not re.search(r'(?i)secret|token|cookie|password|authorization', value))
+
+
+def error_code(exc):
+    """Fixed enumeration for a caught stop; never the exception text itself."""
+    name = type(exc).__name__
+    code = getattr(exc, 'code', None)
+    if name == 'PipelineError' and _safe_code(code):
+        return code
+    if name == 'LookupError' and isinstance(exc, ValueError):
+        return 'fine_product_lookup_failed'
+    if isinstance(exc, ImportError):
+        return 'dependency_import_failed'
+    if isinstance(exc, OSError):
+        return 'filesystem_or_network_error'
+    if isinstance(exc, RuntimeError):
+        return 'unexpected_runtime_error'
+    return 'unclassified'
 
 
 def _safe_business_text(value):
@@ -273,10 +290,11 @@ def main(argv=None) -> int:
         from serial_batch import execute as execute_batch
         try:
             return execute_batch(argv, main)
-        except (ValueError, OSError, KeyError):
+        except (ValueError, OSError, KeyError, RuntimeError) as exc:
             print(json.dumps({'summary': {'execution_status': 'failed',
                 'conclusion': '流程未完成，需要处理后续跑',
-                'reason': 'serial_input_or_artifact_binding_failed'}}, ensure_ascii=False))
+                'reason': 'serial_input_or_artifact_binding_failed',
+                'error_code': error_code(exc)}}, ensure_ascii=False))
             return 2
 
     p = argparse.ArgumentParser(description="淘工厂资产盘算：登录闸门 → 导出 → 合并（单公司）",
@@ -462,12 +480,15 @@ def main(argv=None) -> int:
         with SessionScope():
             return execute(args, company_folder, export_cmd, merge_cmd, run, run_gate,
                            gate_cmd, resolve_skill_script)
-    except (ValueError, OSError, KeyError, ImportError):
-        # Exceptions can contain child/network values or user-supplied paths.
-        print('流水线未完成；保留成果，同批次 --resume；请核实阶段状态', file=sys.stderr, flush=True)
+    except (ValueError, OSError, KeyError, ImportError, RuntimeError) as exc:
+        # Exceptions can contain child/network values or user-supplied paths:
+        # only the fixed error_code enumeration leaves this process.
+        code = error_code(exc)
+        print(f'流水线未完成（{code}）；保留成果，同批次 --resume；请核实阶段状态', file=sys.stderr, flush=True)
         print(json.dumps({'summary': {'execution_status': 'failed', 'company': args.company_name,
             'conclusion': '流程未完成，需要处理后续跑', 'resume_required': True,
-            'reason': 'input_artifact_or_dependency_validation_failed'}}, ensure_ascii=False), flush=True)
+            'reason': 'input_artifact_or_dependency_validation_failed',
+            'error_code': code}}, ensure_ascii=False), flush=True)
         return 2
 
 
