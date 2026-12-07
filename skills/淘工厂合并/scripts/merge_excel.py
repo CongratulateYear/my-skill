@@ -33,7 +33,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-EXPORT_ROOT_DEFAULT = Path("~/Downloads/淘工厂导出").expanduser()
+from tgc_paths import default_export_root
 # 合并内核已随本 skill 内置（源自 asset-inventory 的 pan_suan_builder.py +
 # 盘算模板.xlsx）；asset-inventory skill 若还在，其副本作为兼容回退。
 _SKILL_ROOT = Path(__file__).resolve().parents[1]
@@ -257,8 +257,8 @@ def main() -> int:
     p.add_argument("--company-name", required=True, help="公司/店铺名称，取用户消息原文；写入公司汇总「店铺」列")
     p.add_argument("--settlement-date", help="结算日期 YYYY-MM-DD 或 YYYY-MM-DD_YYYY-MM-DD；缺省用当天")
     p.add_argument("--files", nargs="+", type=str, help="用户直接给的文件路径（与导出文件夹二选一）")
-    p.add_argument("--export-root", type=Path, default=EXPORT_ROOT_DEFAULT,
-                   help="淘工厂导出的输出根目录（默认 ~/Downloads/淘工厂导出）")
+    p.add_argument("--export-root", type=Path, default=None,
+                   help="淘工厂导出的输出根目录（默认系统下载目录/淘工厂导出）")
     p.add_argument("--export-folder", type=Path, help="直接指定公司导出文件夹，优先于 --batch-folder 和 --export-root")
     p.add_argument("--batch-folder", type=Path, help="批次目录，在其中定位 <公司名称>_<结算日期> 公司文件夹")
     p.add_argument("--output-dir", type=Path, help="显式覆盖输出目录，优先级最高（默认：公司导出文件夹的父目录；--files 为第一个文件所在目录）")
@@ -269,6 +269,8 @@ def main() -> int:
     p.add_argument("--no-recalculate", action="store_true", help="保留兼容：禁用缓存刷新（默认不刷新）")
     args = p.parse_args()
 
+    if not (args.files or args.export_folder or args.batch_folder):
+        args.export_root = args.export_root or default_export_root()
     settlement = normalize_settlement(args.settlement_date)
     sources, out_dir = collect_sources(args, settlement)
     out_path = out_dir.expanduser() / f"{safe_name(args.company_name)}_{settlement}.xlsx"

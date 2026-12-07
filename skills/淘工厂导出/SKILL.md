@@ -51,7 +51,7 @@ description: 从淘工厂导出17类账单/数据文件（消费者体验提升�
 ## 路径与参数（Windows / macOS）
 
 - `<本技能目录>` 从实际加载的 skill 路径取得，`<skills根>` 为其父目录；不得硬编码用户名、盘符或安装位置。Python 使用本机可用解释器（macOS 通常 `python3`，Windows 通常 `python`）。
-- `--output-root Path`：默认 `Path.home()/Downloads/淘工厂导出`，自动展开 `~` 并解析为绝对路径。
+- `--output-root Path`：默认系统下载目录下的 `淘工厂导出`（Windows用Known Folder API解析重定向位置），自动展开 `~` 并解析为绝对路径。
 - `--batch-folder Path`：可选批次**总目录**，优先于 `--output-root`；内部仍创建 `<公司名称>_<开始>_<结束>` 公司目录，不把批次路径当作公司目录。
 - 多公司由上层严格按用户顺序逐家调用，每次复用同一个 `--batch-folder`；本脚本每次只处理一个公司。总编排可继续调用 `build_folder(output_root, company, args)`；公开 `folder_name(company, start, end)` 返回公司日期目录名。
 - `--browser` 原样透传：`auto/chrome/chrome-beta/chrome-canary/edge/brave/chromium`。
@@ -99,6 +99,8 @@ python "<本技能目录>/scripts/taogongchang_export.py" \
 - 轮询、查询和下载的幂等请求遇到 TLS EOF、连接重置或短暂超时时最多退避重试三次；任务创建请求不自动重试。失败状态额外保存模块、操作阶段、任务编号摘要、错误类型和重试次数，供总编排摘要定位。
 - 完成后汇报：公司名称、执行的流程清单、每流程查询条数/taskId、最终 xlsx 清单、导出文件夹绝对路径；失败时列出已完成与失败流程及 `--resume` 续跑方式。
 
+独立导出在任何工作目录移动、下载或发布前获取公司路径对应的OS锁；即使显式 `--state-dir` 不同，也争用同一公司锁。总盘算通过进程内有效持锁对象调用导出门面，下载内核仍为子进程；无命令行或环境变量跳过锁的入口。
+
 ## 远端任务持久化与安全恢复
 
 - FBI账单及 hosting「所有商品效果数据导出」在发起创建请求**之前**将 `remoteTasks[模块].phase=creating` 写入原状态文件（临时文件写入、flush/fsync 后原子替换）；收到唯一合法 `taskId` 后，立即写为 `phase=created`，再开始轮询。仅保存日期、查询条数、任务编号，不保存认证信息或下载 URL。
@@ -106,7 +108,7 @@ python "<本技能目录>/scripts/taogongchang_export.py" \
 - `creating` 禁止重建。旧状态、网络创建结果未知、响应冲突均阻断自动关联，走下文显式核实恢复；不要删状态/改 phase/去掉 `--resume`。唯一例外：新Hosting状态已保存完整创建前快照和允许回执兜底标记时，按下文新增任务证据链只读关联，不重复创建。
 - 旧状态的已完成模块与 `results.status/publishFiles`、手工 skip 及编排发布凭证保持兼容，不升级/猜测历史结果。旧未完成远端任务若缺少可靠跟踪条目，保守停止，不能承诺去重；仅查询明细不创建远端任务的处罚数据不受此限制。
 - taskId 统一要求为**字符串**，1–128位，首位字母或数字，其余仅字母、数字、下划线、连字符；响应、续跑、轮询匹配及下载路径共用校验，拒绝整数、空白、路径片段、冲突编号及从响应文本猜编号。服务端若变更格式需人工核对再调整，不能静默放宽。
-- 边界：这是单进程同状态文件的保守恢复协议，不是服务器幂等键、并发锁或断电事务。创建前意图写入到编号检查点之间的进程中断可能留下已创建但未知的远端任务，不能自动消除该不确定窗口；状态文件丢失/被改写、并发运行和显式新任务也不保证全局 exactly-once。不要并发写同一公司/运行目录。
+- 边界：这是单进程同状态文件的保守恢复协议，不是服务器幂等键或断电事务；公司并发锁由公开入口维护。创建前意图写入到编号检查点之间的进程中断可能留下已创建但未知的远端任务，不能自动消除该不确定窗口；状态文件丢失/被改写、并发运行和显式新任务也不保证全局 exactly-once。不要并发写同一公司/运行目录。
 - 离线回归：在本 skill 的 `scripts/` 执行 `python -B -m unittest -v test_task_recovery test_taogongchang_export`。新增恢复测试仅用合成 fixture 和 mock，禁用网络打开；覆盖写前意图、编号立即落盘、响应丢失/缺ID/非法ID、落盘失败、同任务恢复、FAILED/超时保留、hosting精确匹配、旧状态阻断及 taskId 边界。不访问cookie/凭据或历史业务目录。
 
 ## 安全红线
@@ -120,7 +122,7 @@ python "<本技能目录>/scripts/taogongchang_export.py" \
 ## 依赖
 
 - Python 3.11+，`cryptography`、`openpyxl`（缺依赖时用 uv 建 venv：`uv venv /tmp/tgexport-venv --python 3.12 && uv pip install --python /tmp/tgexport-venv/bin/python cryptography openpyxl`）。
-- 依赖同级 skill：「淘工厂登录」（登录态闸门、公司名校验及规范Playwright适配器）。下载器 `tmall_bill_download.py`、`tmall_session.py`、`_bootstrap.py` 位于本skill的 `scripts/`；`playwright_session.py`仅兼容转发至同级登录skill，缺依赖须停止而非退回陈旧复制。不依赖asset-inventory。
+- 依赖同级 skill：「淘工厂登录」（服务端登录态闸门及规范Playwright适配器）。下载器 `tmall_bill_download.py`、`tmall_session.py`、`_bootstrap.py` 位于本skill的 `scripts/`；`playwright_session.py`仅兼容转发至同级登录skill，缺依赖须停止而非退回陈旧复制。不依赖asset-inventory。
 - 共享 vendor 目录 `<skills根>/.vendor`（装淘工厂登录 skill 时已就位）。
 
 说明：不核验或展示 `erpMobile`、公司名称对比结果；`--company-name` 仅用于输出目录与表格店铺命名。
@@ -149,4 +151,4 @@ python "<本技能目录>/scripts/taogongchang_export.py" \
 
 ## Cookie复用范围
 
-公司流水线在一个SessionScope内运行：登录闸门与下载子进程复用内存快照，17流程不逐个连接浏览器。独立导出进程本身也只获取一次；进程退出不保存Cookie，新命令需重新获取。登录/换公司或过期后结束旧scope并重新获取，服务端公司验证不省略。Magpie登录、官方扩展取Cookie、Python HTTP业务各司其职，无网页桥。
+公司流水线在一个SessionScope内运行：登录闸门与下载子进程复用内存快照，17流程不逐个连接浏览器。独立导出进程本身也只获取一次；进程退出不保存Cookie，新命令需重新获取。登录/换公司或过期后结束旧scope并重新获取，服务端登录态验证不省略（不核对公司名称或手机号）。Magpie登录、官方扩展取Cookie、Python HTTP业务各司其职，无网页桥。

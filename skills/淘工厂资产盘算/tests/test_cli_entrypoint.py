@@ -22,6 +22,19 @@ class EntryPointTests(unittest.TestCase):
         self.assertIn('淘工厂资产盘算', result.stdout.decode('utf-8'))
         self.assertEqual(result.stderr, b'')
 
+    def test_all_module_chinese_alias_keeps_merge_in_dry_run(self):
+        with tempfile.TemporaryDirectory(prefix='tgc-alias-dry-run-') as td:
+            batch = Path(td)/'must-not-exist'
+            result = subprocess.run([sys.executable, str(SCRIPTS / 'pansuan_pipeline.py'),
+                '--company-name','测试','--module','所有流程','--order-pay-start','2026-09-01',
+                '--order-pay-end','2026-09-30','--write-off-start','2026-10-01',
+                '--write-off-end','2026-10-31','--batch-folder',str(batch),'--dry-run'],
+                capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8'))
+            self.assertIn(b'strict merge', result.stdout)
+            self.assertNotIn('跳过合并'.encode(), result.stdout)
+            self.assertFalse(batch.exists())
+
     def test_python_invalid_arguments_keep_exit_two(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPTS / 'pansuan_pipeline.py')],

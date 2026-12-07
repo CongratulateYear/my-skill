@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""淘工厂资产盘算：单公司登录 → 导出 → 条件ERP → 一次严格合并 → 校验。
+"""淘工厂资产盘算：单公司登录 → 导出 → 条件商品回填 → 一次严格合并 → 校验。
 
 公司级日志复用本次发布凭证；ERP失败后续跑不重导已完成账单。
 多公司仍由上层严格串行。凭据仅内存，ERP身份约束独立提供。
@@ -32,8 +32,7 @@ DEPENDENCIES = [
     ("淘工厂导出", resolve_skill_script("淘工厂导出", "taogongchang-export", "taogongchang_export.py")),
     ("淘工厂合并", resolve_skill_script("淘工厂合并", "taogongchang-merge", "merge_excel.py")),
 ]
-EXPORT_ROOT_DEFAULT = Path("~/Downloads/淘工厂导出").expanduser()
-ALL_MODULE_WORDS = {"all", "全部", ""}
+from tgc_paths import default_export_root
 
 
 def check_dependencies() -> None:
@@ -271,6 +270,27 @@ def run(command: list[str]) -> int:
     return completed.returncode
 
 
+def run_export(command, ownership):
+    """Keep publication under the parent's lock; downloader remains a child process."""
+    import contextlib
+    import importlib.util
+    import io
+    spec = importlib.util.spec_from_file_location('tgc_locked_export', command[1])
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    output = io.StringIO()
+    # Like run(), expose only allowlisted failure diagnostics from the downloader.
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        try:
+            rc = exporter.main(command[2:], lock_ownership=ownership, download_run=run)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 2
+    run.last_diagnostic = safe_diagnostic(parse_state(output.getvalue())) if rc else {}
+    if run.last_diagnostic:
+        print(json.dumps(run.last_diagnostic, ensure_ascii=False), flush=True)
+    return rc
+
+
 def run_gate(command: list[str]) -> tuple[int, dict]:
     """跑登录闸门：截获 stdout 的 JSON 状态，失败时把 action 文案带给调用方。"""
     completed = subprocess.run(command, capture_output=True, text=True,
@@ -310,8 +330,8 @@ def main(argv=None) -> int:
     p.add_argument("--write-off-end", help="结算结束 YYYY-MM-DD（用户给的结算日期）")
     p.add_argument("--settlement-date",
                    help="合并用结算日期；缺省用结算区间，再退支付区间，再退当天")
-    p.add_argument("--export-root", type=Path, default=EXPORT_ROOT_DEFAULT,
-                   help="淘工厂导出输出根目录（默认 ~/Downloads/淘工厂导出）")
+    p.add_argument("--export-root", type=Path, default=None,
+                   help="淘工厂导出输出根目录（默认系统下载目录/淘工厂导出）")
     p.add_argument("--fetch-file", type=Path,
                    help="用户贴的 queryBillDetail fetch；跳过本机闸门，导出内核仍验证该会话登录态")
     p.add_argument("--login-wait", type=float, default=10.0,
@@ -385,16 +405,17 @@ def main(argv=None) -> int:
                 raise ValueError("开始日期不能晚于结束日期")
         except ValueError as exc:
             p.error(f"--settlement-date 无效：{exc}")
+    if args.settlement_date:
+        args.settlement_date = '_'.join(parts)
     if not args.order_pay_start or not args.write_off_start:
         p.error("支付和结算日期区间均须提供")
-    args.export_root = args.export_root.expanduser().resolve()
+    args.export_root = (args.export_root or args.batch_folder or default_export_root()).expanduser().resolve()
     if args.batch_folder:
         args.batch_folder = args.batch_folder.expanduser().resolve()
 
     check_dependencies()
     ensure_login, export_script, merge_script = (str(script) for _, script in DEPENDENCIES)
     module = str(args.module).strip()
-    is_all_module = module.lower() in ALL_MODULE_WORDS or module in ALL_MODULE_WORDS
 
     # 1) 登录闸门：只验证当前会话登录态（不对比登录公司名称或手机号；
     #    ensure_login 自带 cookie/playwright，失败时按两种情况恢复）
@@ -432,6 +453,11 @@ def main(argv=None) -> int:
     args.canonical_module = layout.MODULE_ALIASES.get(module, module)
     if args.canonical_module not in {"all", *layout.MODULE_DISPLAY_NAMES}:
         p.error("未知流程")
+    module = args.canonical_module
+    args.module = module
+    is_all_module = module == "all"
+    at = export_cmd.index("--module")
+    export_cmd[at + 1] = module
     merge_cmd = None
 
     # 3) 合并：仅 full + 全部流程 时执行
@@ -462,7 +488,7 @@ def main(argv=None) -> int:
         print("export 模式：不合并；需要合并时跑「淘工厂合并」skill")
 
     if args.dry_run:
-        print("DRY RUN: 登录 → 导出 → 本次有效罚款条件ERP → 一次严格合并 → 待核查页 → 公式重算 → 校验发布")
+        print("DRY RUN: 登录 → 导出 → 本次有效罚款商品回填 → 一次严格合并 → 待核查页 → 公式重算 → 校验发布")
         print('DRY RUN: export（参数不回显）')
         if merge_cmd:
             print('DRY RUN: strict merge（参数不回显）')
@@ -479,7 +505,7 @@ def main(argv=None) -> int:
         from playwright_session import SessionScope
         with SessionScope():
             return execute(args, company_folder, export_cmd, merge_cmd, run, run_gate,
-                           gate_cmd, resolve_skill_script)
+                           gate_cmd, resolve_skill_script, export_run=run_export)
     except (ValueError, OSError, KeyError, ImportError, RuntimeError) as exc:
         # Exceptions can contain child/network values or user-supplied paths:
         # only the fixed error_code enumeration leaves this process.

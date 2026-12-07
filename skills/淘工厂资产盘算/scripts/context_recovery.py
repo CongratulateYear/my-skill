@@ -74,7 +74,7 @@ def load_source_refs(path, bound):
 
 def resume_arguments(bound, refs, runtime_options=None):
     """Revalidate stored metadata through the normal serial allowlist before use."""
-    from serial_batch import binding, parse
+    from serial_batch import binding, canonical_binding, parse
     if not isinstance(bound, dict) or set(bound) != {'version', 'companies', 'inputs'}:
         raise ValueError('invalid serial input binding')
     if bound['version'] != 1 or not isinstance(bound['companies'], list) or not isinstance(bound['inputs'], dict):
@@ -90,7 +90,7 @@ def resume_arguments(bound, refs, runtime_options=None):
             argv.extend([key, value])
         else:
             raise ValueError('invalid serial input binding')
-    if binding(*parse(argv)) != bound:
+    if binding(*parse(argv)) != canonical_binding(bound):
         raise ValueError('serial recovery binding is not canonical')
     metadata = source_record(bound, refs, runtime_options)
     for key, value in sorted(metadata['runtime_options'].items()):

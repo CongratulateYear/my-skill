@@ -4,11 +4,50 @@ import unittest
 import sys
 import tempfile
 from pathlib import Path
+from openpyxl import Workbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import fine_product_lookup as lookup
 
 
 class FineLookupTests(unittest.TestCase):
+    def test_enrichment_receipt_recovers_publication_and_review_rows(self):
+        import hashlib
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lookup_test_matcher", Path(__file__).resolve().parents[2]/"淘工厂聚水潭/scripts/jst_match.py")
+        matcher = importlib.util.module_from_spec(spec); spec.loader.exec_module(matcher)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); path = root/'处罚数据.xlsx'
+            wb = Workbook(); ws = wb.active; ws.title = '处罚数据'
+            ws.append(['主订单号','商品id','商品标题','处罚金额'])
+            ws.append(['123',None,None,10]); ws.append([None,None,None,20])
+            wb.save(path); wb.close()
+            original_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            result = lookup.enrich_workbook(path, {'123': {('456','商品甲')}}, matcher,
+                root/'backups', evidence_path=root/'evidence.json', evidence_run_id='run-1')
+            self.assertEqual(result['review_rows'], 1)
+            self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), original_sha)
+            resumed = lookup.resume_enrichment(path, root/'evidence.json', 'run-1', original_sha,
+                matcher, root/'backups')
+            self.assertEqual(resumed, result)
+            self.assertEqual(resumed['report'][0]['reason_code'], 'no_order_id')
+            self.assertIsNone(lookup.resume_enrichment(path, root/'missing.json', 'run-1',
+                original_sha, matcher, root/'backups'))
+
+    def test_enrichment_receipt_rejects_unproven_edited_workbook(self):
+        import hashlib
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lookup_test_matcher", Path(__file__).resolve().parents[2]/"淘工厂聚水潭/scripts/jst_match.py")
+        matcher = importlib.util.module_from_spec(spec); spec.loader.exec_module(matcher)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);path=root/'处罚数据.xlsx'
+            self._make_fine_workbook(path, None, None)
+            original_sha=hashlib.sha256(path.read_bytes()).hexdigest()
+            lookup.enrich_workbook(path, {}, matcher, root/'backups', evidence_path=root/'evidence.json', evidence_run_id='run-2')
+            path.write_bytes(b'external modification')
+            with self.assertRaisesRegex(lookup.LookupError, '不符'):
+                lookup.resume_enrichment(path, root/'evidence.json', 'run-2', original_sha,
+                    matcher, root/'backups')
+
     def test_history_requests_use_current_timestamp_for_all_pages(self):
         from unittest.mock import patch
         from urllib.parse import parse_qs, urlsplit

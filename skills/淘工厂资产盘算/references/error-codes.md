@@ -59,4 +59,4 @@
 | `heartbeat_interval_invalid` / `progress_stage_unknown` | 进度参数或内部阶段名无效 |
 | `unclassified` | 尚未归类的校验停止（结构验收、重算、对账等子模块），按阶段进度定位 |
 
-回填阶段的会话失效不属于失败：它返回退出码 3 与 `awaiting_agent`，见主 SKILL.md §5.2。
+回填阶段的会话失效不属于失败：它返回退出码 3 与 `awaiting_agent`，见主 SKILL.md §5。

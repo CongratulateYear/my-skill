@@ -8,7 +8,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
-from company_run import locked, save, PipelineError
+from company_run import export_support, locked, save, PipelineError
 from switch_session import probe
 from tgc_runtime import runtime_for
 from context_recovery import split_source_refs, source_record, load_context, recovery_plan, RUNTIME_OPTIONS
@@ -56,6 +56,21 @@ def parse(argv):
     return companies, options
 
 
+def canonical_binding(bound):
+    if not isinstance(bound, dict) or not isinstance(bound.get('inputs'), dict):
+        raise ValueError('invalid serial input binding')
+    values = bound['inputs'].copy()
+    if not isinstance(values.get('--module'), str) or not isinstance(values.get('--settlement-date', ''), str):
+        raise ValueError('invalid serial input binding')
+    export_support()
+    from taogongchang_export import MODULE_ALIASES
+    module = values['--module'].strip()
+    values['--module'] = MODULE_ALIASES.get(module, module)
+    if '--settlement-date' in values:
+        values['--settlement-date'] = values['--settlement-date'].strip().replace('~', '_')
+    return {**bound, 'inputs': values}
+
+
 def binding(companies, options):
     values = {}
     for flag in VALUES:
@@ -73,7 +88,7 @@ def binding(companies, options):
     immutable['--erp-proven-partner-consent'] = '--erp-proven-partner-consent' in options
     if '--amount-audit' in options:
         immutable['--amount-audit'] = True
-    return {'version': 1, 'companies': companies, 'inputs': immutable}
+    return canonical_binding({'version': 1, 'companies': companies, 'inputs': immutable})
 
 
 def company_paths(company, bound):
@@ -110,10 +125,18 @@ def execute(argv, company_main):
     bound = binding(companies, options)
     runtime_options = {key: options[options.index(key) + 1] for key in RUNTIME_OPTIONS if key in options}
     record_logout = '--record-logout' in options
+    root = runtime_for(Path(bound['inputs']['--batch-folder']))
+    manifest = root / 'serial-inputs.json'
     if record_logout and ('--resume' not in options or '--dry-run' in options):
         raise PipelineError('record_logout_requires_resume', 'record logout requires a real serial resume')
     if '--resume' in options:
-        stored = load_context(runtime_for(Path(bound['inputs']['--batch-folder'])) / 'serial-context.json', bound)
+        if manifest.exists():
+            original = json.loads(manifest.read_text(encoding='utf-8'))
+            if canonical_binding(original) != bound:
+                raise PipelineError('serial_resume_inputs_mismatch', 'serial resume requires identical ordered companies and inputs')
+            # Context records authenticate the original spelling, including legacy aliases.
+            bound = original
+        stored = load_context(root / 'serial-context.json', bound)
         for key, value in stored['runtime_options'].items():
             if key not in runtime_options:
                 options.extend([key, value])
@@ -140,9 +163,7 @@ def execute(argv, company_main):
     if '--dry-run' in options:
         print(json.dumps({'dry_run': True, 'company_count': len(companies), 'serial': True}))
         return 0
-    root = runtime_for(Path(bound['inputs']['--batch-folder']))
     root.mkdir(parents=True, exist_ok=True)
-    manifest = root / 'serial-inputs.json'
     with locked(root / '.serial-batch.lock'):
         context_file = root / 'serial-context.json'
         if manifest.exists():

@@ -21,6 +21,8 @@ class FinalizeTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        runtime = patch.object(export, 'runtime_directory', return_value=self.root/'internal')
+        runtime.start(); self.addCleanup(runtime.stop)
 
     def publish(self, work, module):
         keys = list(export.MODULE_DISPLAY_NAMES) if module == 'all' else [module]
@@ -115,6 +117,50 @@ class FinalizeTests(unittest.TestCase):
         self.put("GEI@2026.xlsx", "effects")
         result = export.finalize_folder(self.root, "all")
         self.assertEqual({p.name for p in result}, {"商品贷款.xlsx", "商品贷款_2.xlsx", "所有商品效果数据导出.xlsx"})
+
+    def test_standalone_export_refuses_an_existing_company_lock(self):
+        import company_lock
+        root = self.root
+        (root/'internal').mkdir()
+        args = self.cli_args('--state-dir', str(root/'internal'))
+        with company_lock.locked(root/'internal'/'.company-run.lock'), \
+             patch.object(export.sys, 'argv', args), \
+             patch.object(export.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, '禁止并发'):
+                export.main()
+        run.assert_not_called()
+        self.assertFalse((root/'output').exists())
+
+    def test_different_state_dir_still_contends_for_same_company(self):
+        import company_lock
+        (self.root/'internal').mkdir()
+        with company_lock.locked(self.root/'internal'/'.company-run.lock'), \
+             patch.object(export.subprocess,'run') as run:
+            with self.assertRaisesRegex(ValueError,'禁止并发'):
+                export.main(self.cli_args('--state-dir',str(self.root/'different'))[1:])
+        run.assert_not_called()
+        self.assertFalse((self.root/'different').exists())
+
+    def test_live_parent_ownership_runs_without_relocking_and_stale_owner_stops(self):
+        import company_lock
+        (self.root/'internal').mkdir()
+        argv=self.cli_args('--state-dir',str(self.root/'internal'))[1:]
+        def download(command):
+            # The original kernel lock is still held during the download.
+            with self.assertRaisesRegex(ValueError,'禁止并发'):
+                with company_lock.locked(self.root/'internal'/'.company-run.lock'):
+                    self.fail('concurrent writer acquired lock')
+            return 3
+        with company_lock.locked(self.root/'internal'/'.company-run.lock') as owner:
+            self.assertEqual(export.main(argv,lock_ownership=owner,download_run=download),3)
+        with self.assertRaisesRegex(ValueError,'ownership required'):
+            export.main(argv,lock_ownership=owner,download_run=lambda cmd:self.fail('stale lock used'))
+
+    def test_cli_has_no_parent_lock_bypass(self):
+        with patch.object(export.subprocess,'run') as run:
+            with self.assertRaises(SystemExit):
+                export.main(self.cli_args('--company-lock-held-by-parent')[1:])
+        run.assert_not_called()
 
     def test_cli_passthrough_without_network(self):
         argv = ["export", "--company-name", "公司", "--module", "罚款",

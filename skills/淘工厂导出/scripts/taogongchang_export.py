@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tgc_paths import default_export_root
 
 # 下载内核已随本 skill 内置（源自 asset-inventory，--no-pan-suan 纯导出模式）；
 # asset-inventory skill 若还装着，其副本作为兼容回退。
@@ -302,7 +303,7 @@ def cleanup_warning(retired: Path, exc: Exception) -> str:
             f"filename2={getattr(exc, 'filename2', None)!r}")
 
 
-def main() -> int:
+def main(argv=None, *, lock_ownership=None, download_run=None) -> int:
     p = argparse.ArgumentParser(description="淘工厂导出：17 个账单流程纯导出到单一文件夹")
     p.add_argument("--module", default="all",
                    help="流程名（中英文均可），默认 all 全部17个流程")
@@ -314,8 +315,8 @@ def main() -> int:
     p.add_argument("--order-pay-end", help="支付结束 YYYY-MM-DD（用户给的支付日期）")
     p.add_argument("--fetch-file", type=Path,
                    help="用户贴的 queryBillDetail fetch 文本文件；省略则用本机浏览器登录态")
-    p.add_argument("--output-root", type=Path, default=Path.home() / "Downloads" / "淘工厂导出",
-                   help="输出根目录，默认 ~/Downloads/淘工厂导出")
+    p.add_argument("--output-root", type=Path, default=None,
+                   help="输出根目录，默认系统下载目录/淘工厂导出")
     p.add_argument("--batch-folder", type=Path, help="批次总目录；公司日期文件夹放在其内部，优先于 output-root")
     p.add_argument("--state-dir", type=Path, help="运行状态与临时工作目录（必须在公司导出目录之外）")
     p.add_argument("--browser", choices=["auto", "chrome", "chrome-beta", "chrome-canary", "edge", "brave", "chromium"])
@@ -326,7 +327,7 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true", help="只显示请求计划，不实际导出")
     p.add_argument("--result-file", type=Path, help="本次发布凭证JSON（供总编排核实，不含凭据）")
     p.add_argument("--run-id", help="总编排本次运行标识")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.bridge_url:
         p.error("自建桥已停用；请使用 --transport playwright")
 
@@ -347,6 +348,7 @@ def main() -> int:
         except ValueError as exc:
             p.error(str(exc))
 
+    args.output_root = args.output_root or args.batch_folder or default_export_root()
     folder = build_folder(args.output_root, args.company_name, args)
     args.skip_module = [MODULE_ALIASES.get(key, key) for key in args.skip_module]
     if any(key not in MODULE_DISPLAY_NAMES for key in args.skip_module):
@@ -361,6 +363,27 @@ def main() -> int:
     work = state_root / f".work-{module}"
     if args.result_file and (args.result_file == work or work in args.result_file.parents):
         p.error("发布凭证必须放在临时工作目录之外")
+    # Always lock the company path, even when callers choose a different state-dir.
+    # The pipeline calls this in-process with its live ownership object; CLI callers
+    # cannot bypass locking using a flag or environment variable.
+    if args.dry_run:
+        return _execute_export(args, folder, state_root, work, module, p, download_run)
+    from contextlib import ExitStack
+    from company_lock import locked
+    canonical_root = runtime_directory(folder)
+    with ExitStack() as stack:
+        if lock_ownership is None:
+            canonical_root.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(locked(canonical_root / '.company-run.lock'))
+        else:
+            lock_ownership.require(canonical_root / '.company-run.lock')
+        if state_root != canonical_root:
+            state_root.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(locked(state_root / '.company-run.lock'))
+        return _execute_export(args, folder, state_root, work, module, p, download_run)
+
+
+def _execute_export(args, folder, state_root, work, module, p, download_run=None):
     if not args.dry_run:
         # Do not silently abandon old task state: it may represent a remote
         # task whose creation outcome is unknown. Migration requires review.
@@ -424,10 +447,10 @@ def main() -> int:
     print(f"公司名称：{args.company_name}")
     print(f"流程：{module}")
     print(f"导出文件夹：{folder}")
-    proc = subprocess.run(cmd)
+    returncode = download_run(cmd) if download_run else subprocess.run(cmd).returncode
     if args.dry_run:
-        return proc.returncode
-    if proc.returncode == 0:
+        return returncode
+    if returncode == 0:
         states = list(work.glob("*.asset-inventory-state.json"))
         if len(states) != 1:
             raise ValueError("缺少唯一执行状态；拒绝发布")
@@ -475,9 +498,9 @@ def main() -> int:
         for path in kept:
             print(f"  - {path.name}")
     else:
-        print(f"\n导出脚本退出码 {proc.returncode}；下载及状态保留在内部运行目录 {work}，"
+        print(f"\n导出脚本退出码 {returncode}；下载及状态保留在内部运行目录 {work}，"
               f"最终交付目录 {folder} 保持不变；可用原参数 --resume 续跑。", file=sys.stderr)
-    return proc.returncode
+    return returncode
 
 
 if __name__ == "__main__":

@@ -56,6 +56,9 @@ def _append_review(wb, erp, fine):
     ws = wb.create_sheet('待核查')
     ws.append(['处罚Sheet', '原始行号', '订单号', '原因代码', '核查说明', '处罚金额（元）', '金额分类'])
     matching = (erp or {}).get('matching') or {}
+    if ((erp or {}).get('matching_status') in ('needs_review', 'partial_match')
+            and not isinstance(matching.get('report'), list)):
+        raise ValueError('Review evidence missing; cannot report zero review rows')
     rows = [r for r in matching.get('report', []) if r.get('reason_code') != 'matched']
     reason_counts = matching.get('reason_counts') or {}
     expected_rows = sum(value for key,value in reason_counts.items() if key != 'matched')

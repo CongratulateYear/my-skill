@@ -123,6 +123,35 @@ class SerialTests(unittest.TestCase):
     def start_first_company(self):
         return self.execute()
 
+    def test_legacy_alias_binding_resumes_with_equivalent_inputs(self):
+        from context_recovery import source_record
+        period = '2026-09-01_2026-10-31'
+        argv = self.argv() + ['--module', '所有流程', '--settlement-date', period.replace('_', '~'),
+                              '--source-message-ref', 'm00123', '--browser', 'edge']
+        self.assertEqual(self.execute(argv)[0], 3)
+        root = self.runtime(self.batch)
+        manifest = root / 'serial-inputs.json'
+        metadata = root / 'serial-context.json'
+        legacy = json.loads(manifest.read_text())
+        self.assertEqual(legacy['inputs']['--module'], 'all')
+        self.assertEqual(legacy['inputs']['--settlement-date'], period)
+        legacy['inputs'].update({'--module': '所有流程', '--settlement-date': period.replace('_', '~')})
+        c.save(manifest, legacy)
+        c.save(metadata, source_record(legacy, ['m00123'], {'--browser': 'edge'}))
+        before = (manifest.read_bytes(), metadata.read_bytes())
+        for module, date in [('罚款', period), ('all', '2026-09-01_2026-10-30')]:
+            with self.subTest(module=module, date=date), self.assertRaises(c.PipelineError) as rejected:
+                self.execute(self.argv(True) + ['--module', module, '--settlement-date', date])
+            self.assertEqual(rejected.exception.code, 'serial_resume_inputs_mismatch')
+        resumed = self.argv(True) + ['--module', 'all', '--settlement-date', period]
+        plan = self.execute(resumed)[1]['context_recovery']
+        self.assertEqual(plan['source_message_refs'], ['m00123'])
+        self.assertIn('edge', plan['resume_arguments'])
+        self.switch_account(plan['resume_arguments'])
+        self.assertEqual(self.execute(resumed)[0], 0)
+        self.assertEqual(self.calls, [('A', 'export'), ('B', 'export')])
+        self.assertEqual((manifest.read_bytes(), metadata.read_bytes()), before)
+
 
     def test_old_session_cannot_start_next_company(self):
         rc, summary = self.start_first_company()

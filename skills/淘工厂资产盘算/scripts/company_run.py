@@ -49,6 +49,7 @@ class Progress:
         self._stage = 'initializing'
         self._started = self._stage_started = time.monotonic()
         self.stage_seconds = {}
+        self._stream = sys.stderr
 
     def _complete_stage(self):
         elapsed = time.monotonic() - self._stage_started
@@ -62,7 +63,7 @@ class Progress:
                   'elapsed_seconds': round(now - self._started, 3),
                   'stage_elapsed_seconds': round(now - self._stage_started, 3)}
         try:
-            print(json.dumps(record), file=sys.stderr, flush=True)
+            print(json.dumps(record), file=self._stream, flush=True)
         except (OSError, ValueError):
             pass  # A closed diagnostic stream must not interrupt a business operation.
 
@@ -475,7 +476,7 @@ def record_handoff(journal, journal_path, service, diagnostic):
     return recovery
 
 
-def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve):
+def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, *, export_run=None):
     if (getattr(args, 'recover_hosting_legacy_mtime', False) and
             getattr(args, 'recover_hosting_task_id', None) is None):
         raise PipelineError('hosting_legacy_mtime_requires_task_id', 'legacy mtime opt-in requires explicit hosting recovery task ID')
@@ -486,7 +487,8 @@ def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve):
         raise PipelineError('erp_scope_approval_requires_resume', 'ERP范围授权只能显式 --resume 使用')
     with Progress(getattr(args, 'heartbeat_interval', 60.0)) as progress:
         progress.handoff = None
-        result = _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress)
+        options = {'export_run': export_run} if export_run is not None else {}
+        result = _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress, **options)
         progress.result = result
         if result:
             from tgc_runtime import runtime_for
@@ -502,7 +504,7 @@ def execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve):
         return 0
 
 
-def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress):
+def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, progress, *, export_run=None):
     identity = {'company': args.company_name, 'module': args.module,
                 'erp_expect_company': getattr(args, 'erp_expect_company', None),
                 'fine_product_source': getattr(args, 'fine_product_source', 'taogongchang'),
@@ -528,14 +530,23 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             old_identity = journal.get('identity') or {}
             if 'amount_audit' not in old_identity:
                 old_identity = {**old_identity, 'amount_audit': False}
-            # --no-recalculate only removes duplicate pre-delivery engine execution;
-            # tolerate this explicit version migration without changing business inputs.
-            compatible_identity = dict(old_identity)
-            if isinstance(compatible_identity.get('merge_command'),list):
-                compatible_identity['merge_command'] = [x for x in compatible_identity['merge_command'] if x != '--no-recalculate']
-            comparison = dict(identity)
-            if isinstance(comparison.get('merge_command'),list):
-                comparison['merge_command'] = [x for x in comparison['merge_command'] if x != '--no-recalculate']
+            # Canonicalization preserves old runs using Chinese module aliases or
+            # '~' dates. An explicit source folder makes export-root irrelevant.
+            from taogongchang_export import MODULE_ALIASES
+            def normalized(value):
+                value = dict(value)
+                value['module'] = MODULE_ALIASES.get(value.get('module'), value.get('module'))
+                command = value.get('merge_command')
+                if isinstance(command, list):
+                    command = [x for x in command if x != '--no-recalculate']
+                    if '--export-folder' in command and '--export-root' in command:
+                        at = command.index('--export-root'); del command[at:at + 2]
+                    if '--settlement-date' in command:
+                        at = command.index('--settlement-date') + 1
+                        command[at] = command[at].strip().replace('~', '_')
+                    value['merge_command'] = command
+                return value
+            compatible_identity, comparison = normalized(old_identity), normalized(identity)
             if compatible_identity != comparison or journal.get('version') != 1:
                 raise PipelineError('resume_identity_mismatch', '续跑公司/日期/模式/输出位置不符')
         else:
@@ -570,7 +581,9 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 command = [c for c in export_cmd if c != '--resume']
                 if args.resume and (state_root / ('.work-' + args.canonical_module)).exists():
                     command.append('--resume')
-                rc = progress.call('export', run, command + ['--state-dir', str(state_root), '--result-file', str(receipt_path), '--run-id', journal['run_id']])
+                export_command = command + ['--state-dir', str(state_root), '--result-file', str(receipt_path), '--run-id', journal['run_id']]
+                rc = (progress.call('export', export_run, export_command, ownership) if export_run else
+                      progress.call('export', run, export_command))
                 if rc:
                     failure = export_failure_evidence(state_root, args.canonical_module)
                     if failure:
@@ -630,9 +643,10 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 if quality.get('no_order_id_rows', 0):
                     print(json.dumps({'fine_data_quality': {
                         'company': args.company_name,
+                        'phase': 'pre_lookup',
                         'total_rows': quality['total_rows'],
                         'no_order_id_rows': quality['no_order_id_rows'],
-                        'action': '保留原商品字段并列入待核查',
+                        'action': '已统计缺少主订单号的行数，待核查行数以商品匹配结果为准',
                     }}, ensure_ascii=False), file=sys.stderr, flush=True)
                 ids = progress.call('fine_verification', matcher.extract_order_ids, fine)
                 enrichment_mode = getattr(args, 'fine_product_source', 'taogongchang')
@@ -648,23 +662,33 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                     journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
                     if enrichment_mode == 'taogongchang':
                         expected_fine_sha = receipt['files'][fine.name]
-                        backup_file = state_root/'fine-originals'/(
-                            Path(fine.name).stem + '-' + expected_fine_sha + Path(fine.name).suffix)
-                        is_known_enrichment = (
-                            journal['stage'] == 'tgc_product_lookup_running' and
-                            backup_file.is_file() and digest(backup_file) == expected_fine_sha and
-                            bool(journal.get('fine_validation', {}).get('ok')) and
-                            journal.get('fine_snapshot') is not None and
-                            validation.validate_fine(fine, journal['fine_snapshot']).get('ok') is True)
+                        recovery_report = None
+                        if journal['stage'] == 'tgc_product_lookup_running':
+                            recovery_report = lookup.resume_enrichment(
+                                fine, state_root/'fine-lookup-evidence.json', journal['run_id'],
+                                expected_fine_sha, matcher, state_root/'fine-originals')
+                            journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
+                        is_known_enrichment = recovery_report is not None
                         if digest(fine) != expected_fine_sha and not is_known_enrichment:
                             raise PipelineError('fine_modified_without_lookup_proof', '罚款已变化但无有效回填凭证；核实并恢复原文件后 --resume')
                         if is_known_enrichment:
+                            matching = recovery_report
                             journal['tgc_product_lookup'] = {
                                 'status':'completed','recovered_from_validated_file':True,
-                                'source':'taogongchang','updated_cells':None,'review_rows':None}
+                                'source':'taogongchang','updated_cells':matching.get('updated_cells'),
+                                'review_rows':matching.get('review_rows')}
+                            journal['fine_data_quality'] = {
+                                **journal.get('fine_data_quality', {}), 'phase':'completed',
+                                'review_rows':matching.get('review_rows'),
+                                'reason_counts':matching.get('reason_counts'),
+                                'review_amount':matching.get('review_amount'),
+                                'review_amount_known_rows':matching.get('review_amount_known_rows'),
+                                'review_amount_unknown_rows':matching.get('review_amount_unknown_rows')}
                             journal['hashes'][fine.name] = digest(fine)
                             journal['erp'] = {'skipped':'taogongchang_selected','execution_status':'skipped',
-                                              'matching_status':'needs_review'}
+                                'matching_status':'needs_review' if matching.get('review_rows') else 'complete_match',
+                                'matching': {key:matching[key] for key in ('sheet','report','counts','reason_counts',
+                                    'review_amount','review_amount_known_rows','review_amount_unknown_rows') if key in matching}}
                             journal['stage'] = 'tgc_lookup_done'
                             save(journal_path,journal)
                         else:
@@ -693,7 +717,8 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                                 drafts = progress.call('fine_verification', lookup.fetch_draft_products, built['session'], draft_ids, built['headers']) if draft_ids else {}
                             else:
                                 products, drafts = {}, {}
-                            result = lookup.enrich_workbook(fine, products, matcher, state_root/'fine-originals', drafts)
+                            result = lookup.enrich_workbook(fine, products, matcher, state_root/'fine-originals', drafts,
+                                evidence_path=state_root/'fine-lookup-evidence.json', evidence_run_id=journal['run_id'])
                             journal['fine_validation'] = validation.validate_fine(fine, journal['fine_snapshot'])
                             journal['tgc_product_lookup'] = {'status':'completed','updated_cells':result['updated_cells'],
                                 'review_rows':result['review_rows'], 'source':'taogongchang'}

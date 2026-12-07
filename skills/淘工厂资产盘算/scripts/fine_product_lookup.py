@@ -5,10 +5,16 @@ Unknown response envelopes fail closed.
 """
 from __future__ import annotations
 import io
+import hashlib
 import json
+import os
 import re
 import time
+import uuid
+import zipfile
+from collections import Counter
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from urllib.request import Request
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -266,7 +272,73 @@ def fetch_draft_products(session, ids, headers, max_pages=100):
     return products
 
 
-def enrich_workbook(path, products, matcher, backup_dir, draft_products=None):
+def _publication_digest(original, matcher, sheet, changes):
+    if not changes:
+        return hashlib.sha256(original).hexdigest()
+    stream = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(original)) as source, zipfile.ZipFile(stream, 'w') as target:
+        if len(source.namelist()) != len(set(source.namelist())):
+            raise LookupError('回填来源含重复ZIP条目')
+        member = matcher._sheet_member(source, sheet)
+        for info in source.infolist():
+            data = source.read(info.filename)
+            target.writestr(info, matcher._patch_sheet(data, changes) if info.filename == member else data)
+        target.comment = source.comment
+    return hashlib.sha256(stream.getvalue()).hexdigest()
+
+
+def resume_enrichment(path, evidence_path, run_id, input_sha256, matcher, backup_dir):
+    """Replay only the exact pre-publication plan; missing evidence proves nothing."""
+    if not evidence_path.exists():
+        return None
+    if evidence_path.is_symlink() or path.is_symlink():
+        raise LookupError('回填凭证或处罚文件不安全')
+    proof = json.loads(evidence_path.read_text(encoding='utf-8'))
+    if (not isinstance(proof, dict) or proof.get('version') != 1 or proof.get('run_id') != run_id
+            or proof.get('filename') != path.name or proof.get('input_sha256') != input_sha256):
+        raise LookupError('回填凭证与本次运行不符')
+    result, changes = proof.get('result'), proof.get('changes')
+    if (not isinstance(result, dict) or not isinstance(changes, dict)
+            or not isinstance(result.get('report'), list)
+            or result.get('review_rows') != len(result['report'])
+            or result.get('updated_cells') != len(changes)
+            or not isinstance(result.get('sheet'), str)
+            or any(not isinstance(k, str) or not re.fullmatch(r'[A-Z]+[1-9][0-9]*', k)
+                   or not isinstance(v, str) for k, v in changes.items())):
+        raise LookupError('回填凭证缺少完整匹配报告')
+    counts, reasons = result.get('counts'), result.get('reason_counts')
+    keys = ('matched', 'unmatched', 'ambiguous', 'invalid', 'conflict')
+    if (not isinstance(counts, dict) or set(counts) != set(keys)
+            or any(type(counts[key]) is not int or counts[key] < 0 for key in keys)
+            or not isinstance(reasons, dict)
+            or any(type(value) is not int or value < 0 for value in reasons.values())
+            or result['review_rows'] != sum(counts[key] for key in keys[1:])
+            or sum(reasons.values()) != sum(counts.values())
+            or any(not isinstance(row, dict) or type(row.get('row')) is not int
+                   or row['row'] < 2 or row.get('reason_code') not in reasons
+                   or row['reason_code'] == 'matched' for row in result['report'])):
+        raise LookupError('回填凭证匹配统计不完整')
+    actual = Counter(row['reason_code'] for row in result['report'])
+    if any(actual[key] != value for key, value in reasons.items() if key != 'matched'):
+        raise LookupError('回填凭证待核查明细与统计不一致')
+    current = path.read_bytes()
+    current_sha = hashlib.sha256(current).hexdigest()
+    backup = backup_dir / f'{path.stem}-{input_sha256}{path.suffix}'
+    original = current if current_sha == input_sha256 else (
+        backup.read_bytes() if backup.is_file() and not backup.is_symlink() else b'')
+    if (hashlib.sha256(original).hexdigest() != input_sha256
+            or _publication_digest(original, matcher, result['sheet'], changes) != proof.get('output_sha256')
+            or current_sha not in (input_sha256, proof['output_sha256'])):
+        raise LookupError('回填文件与发布凭证不符；保留现场核实')
+    if current_sha != proof['output_sha256']:
+        matcher._publish(original, path, result['sheet'], changes, backup_dir)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != proof['output_sha256']:
+        raise LookupError('回填发布结果与凭证不符')
+    return result
+
+
+def enrich_workbook(path, products, matcher, backup_dir, draft_products=None, *,
+                    evidence_path=None, evidence_run_id=None):
     """Match a unique pair, optionally narrowed by existing line product fields."""
     from openpyxl import load_workbook
     if path.is_symlink():
@@ -344,13 +416,34 @@ def enrich_workbook(path, products, matcher, backup_dir, draft_products=None):
         title = ws.title
     finally:
         wb.close()
+    result = {'updated_cells':len(changes), 'review_rows':len(details), 'sheet':title,
+              'report':details, 'counts':counts, 'reason_counts':reason_counts,
+              'review_amount': str(review_amount) if known_amount_rows else None,
+              'review_amount_known_rows': known_amount_rows,
+              'review_amount_unknown_rows': unknown_amount_rows}
+    if evidence_path is not None:
+        evidence_path = Path(evidence_path)
+        evidence = {
+            'version': 1, 'run_id': evidence_run_id, 'filename': path.name,
+            'input_sha256': hashlib.sha256(original).hexdigest(),
+            'output_sha256': _publication_digest(original, matcher, title, changes),
+            'changes': changes, 'result': result,
+        }
+        evidence_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = evidence_path.with_name(evidence_path.name + '.tmp-' + uuid.uuid4().hex)
+        try:
+            with temporary.open('x', encoding='utf-8') as stream:
+                json.dump(evidence, stream, ensure_ascii=False, separators=(',', ':'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, evidence_path)
+        finally:
+            temporary.unlink(missing_ok=True)
     if changes:
         matcher._publish(original, path, title, changes, backup_dir)
-    return {'updated_cells':len(changes), 'review_rows':len(details), 'sheet':title,
-            'report':details, 'counts':counts, 'reason_counts':reason_counts,
-            'review_amount': str(review_amount) if known_amount_rows else None,
-            'review_amount_known_rows': known_amount_rows,
-            'review_amount_unknown_rows': unknown_amount_rows}
+    if evidence_path is not None and hashlib.sha256(path.read_bytes()).hexdigest() != evidence['output_sha256']:
+        raise LookupError('回填发布结果与凭证不符')
+    return result
 
 
 def fetch_pages(session, order_ids, headers, page_size=10, max_pages=100):
