@@ -334,6 +334,9 @@ class SerialTests(unittest.TestCase):
     def test_recovery_flags_apply_only_to_first_unresolved_company(self):
         self.assertEqual(self.start_first_company()[0], 3)
         self.switch_account()
+        self.interrupt = True
+        self.assertEqual(self.execute(self.argv(True))[0], 2)
+        self.interrupt = False
         recorded = []
         def company_main(argv):
             if '--dry-run' not in argv:
@@ -347,6 +350,12 @@ class SerialTests(unittest.TestCase):
         for flag in (*b.RECOVERY, '--recover-hosting-legacy-mtime'):
             self.assertNotIn(flag, recorded[0])
             self.assertIn(flag, recorded[1])
+
+    def test_case_unicode_and_whitespace_collisions_are_rejected(self):
+        for first, second in (('Demo', 'demo'), ('Café', 'Cafe\u0301'), ('Demo Shop', 'Demo-Shop')):
+            with self.subTest(first=first, second=second), self.assertRaises(c.PipelineError) as rejected:
+                b.parse(['--companies', first, second, *self.argv()[3:]])
+            self.assertEqual(rejected.exception.code, 'serial_company_folder_collision')
 
     def test_empty_business_directory_cannot_adopt_old_internal_journal(self):
         bound = b.binding(*b.parse(self.argv()))

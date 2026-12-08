@@ -31,7 +31,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from tgc_paths import default_export_root
+from tgc_paths import company_path_component, default_export_root
 
 # 下载内核已随本 skill 内置（源自 asset-inventory，--no-pan-suan 纯导出模式）；
 # asset-inventory skill 若还装着，其副本作为兼容回退。
@@ -97,15 +97,10 @@ MODULE_DISPLAY_NAMES = {
 }
 
 
-def safe_name(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "-", str(name).strip())
-    return cleaned or "未知公司"
-
-
 def folder_name(company: str, start: str | None, end: str | None) -> str:
     """Public company/date folder naming helper (no filesystem side effects)."""
     suffix = f"{start}_{end}" if start and end else "未给日期"
-    return f"{safe_name(company)}_{suffix}"
+    return company_path_component(company, suffix)
 
 
 def build_folder(output_root: Path, company: str, args: argparse.Namespace) -> Path:
@@ -471,6 +466,7 @@ def _execute_export(args, folder, state_root, work, module, p, download_run=None
                 "dates": {key: getattr(args, key) for key in
                           ("order_pay_start", "order_pay_end", "write_off_start", "write_off_end")},
                 "module": module, "skipped": sorted(skipped),
+                "company_verification": "session_only",
                 "results": {key: {field: state["results"][key][field] for field in
                                   ("status", "queryRows", "dates") if field in state["results"][key]}
                             for key in selected},

@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from openpyxl import load_workbook
+from delivery_audit import validate_key_amounts
 from openpyxl.utils import get_column_letter
 
 _NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'

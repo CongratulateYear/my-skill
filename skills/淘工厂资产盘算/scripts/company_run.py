@@ -9,18 +9,23 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import uuid
 import math
 import threading
 import time
 from contextlib import contextmanager
+from unicodedata import normalize
+
+from tgc_paths import workbook_path
 
 
 PROGRESS_STAGES = frozenset({
     'initializing', 'resume_verification', 'login', 'export', 'artifact_verification',
     'fine_verification', 'erp_prepare', 'erp_session', 'erp', 'erp_scope_authorization', 'merge',
-    'inventory_validation', 'delivery_recalculation', 'publication', 'final_validation',
+    'inventory_validation', 'delivery_recalculation', 'publication', 'final_validation', 'delivery_key_amounts',
     'delivery_review', 'delivery_coverage', 'delivery_audit_preparation',
     'delivery_engine', 'delivery_cache_transfer', 'delivery_integrity', 'delivery_amount_audit',
 })
@@ -155,6 +160,34 @@ def save(path, value):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temp, path)
+
+
+def publish_workbook(output, candidate, expected, original):
+    from tgc_runtime import runtime_for
+
+    lock_root = runtime_for(output.parent / normalize('NFC', output.name).casefold())
+    lock_root.mkdir(parents=True, exist_ok=True)
+    with locked(lock_root / '.workbook-publish.lock'):
+        if output.is_symlink():
+            raise PipelineError('main_workbook_modified_before_publish', '发布目标是符号链接')
+        current = digest(output) if output.exists() else None
+        if current == expected:
+            return  # Publication succeeded immediately before the journal update.
+        if current != original:
+            raise PipelineError('main_workbook_modified_before_publish', '发布目标已有其他文件或已被外部更改')
+        output.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix='.delivery-', suffix='.xlsx', dir=output.parent)
+        os.close(fd)
+        temp = Path(name)
+        try:
+            shutil.copyfile(candidate, temp)
+            if digest(temp) != expected:
+                raise PipelineError('recalc_candidate_modified', '重算候选文件已变化；拒绝发布')
+            if output.is_symlink() or (digest(output) if output.exists() else None) != current:
+                raise PipelineError('main_workbook_modified_during_publish', '发布时主表被外部更改')
+            os.replace(temp, output)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def export_support():
@@ -412,6 +445,7 @@ def delivery_summary(journal, folder, main_workbook=None):
             'scope_expanded': False,
         },
         'company': identity.get('company'), 'dates': identity.get('dates'),
+        'company_verification': receipt.get('company_verification', 'unknown'),
         'mode': identity.get('mode'), 'main_workbook': None if export_only else (str(main_workbook) if main_workbook else None),
         'source_directory': str(folder),
         'modules': {'total': len(MODULES), 'counts': counts, 'basis': 'receipt'},
@@ -428,6 +462,7 @@ def delivery_summary(journal, folder, main_workbook=None):
             'review_amount_unknown_rows': matching.get('review_amount_unknown_rows')},
         'recalculation': recalculation,
         'structural_validation': check(journal.get('validation')),
+        'key_amounts': journal.get('key_amounts'),
         'amount_audit': {'status': 'not_applicable' if export_only else audit.get('status', 'unknown'),
                          'verified': None if export_only else audit.get('verified'),
                          'blocking': None if export_only else audit.get('blocking'),
@@ -514,13 +549,19 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 'mode': args.mode, 'merge_command': merge_cmd}
     from tgc_runtime import runtime_for
     state_root = runtime_for(folder)
+    output = None
+    if merge_cmd:
+        settlement = args.settlement_date or f'{args.write_off_start}_{args.write_off_end}'
+        destination = args.output_dir.expanduser().resolve() if args.output_dir else folder.parent
+        output = workbook_path(destination, args.company_name, settlement)
     legacy = [folder / name for name in ('.company-run.json', '.company-run.lock',
               '.export-result.json', '.erp-result.json', '.work-' + args.canonical_module)]
     if any(path.exists() or path.is_symlink() for path in legacy):
         raise PipelineError('legacy_in_folder_state', '检测到旧版目录内运行状态；请核实并迁移完整状态或使用新批次，不自动重建任务')
-    state_root.mkdir(parents=True, exist_ok=True)
     journal_path = state_root / '.company-run.json'
-    folder.mkdir(parents=True, exist_ok=True)
+    if args.resume and not journal_path.is_file():
+        raise PipelineError('resume_journal_missing', '找不到原公司的运行记录；核对原批次目录后续跑')
+    state_root.mkdir(parents=True, exist_ok=True)
     with locked(state_root / '.company-run.lock') as ownership:
         progress.set_stage('resume_verification')
         if journal_path.exists():
@@ -550,11 +591,18 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             if compatible_identity != comparison or journal.get('version') != 1:
                 raise PipelineError('resume_identity_mismatch', '续跑公司/日期/模式/输出位置不符')
         else:
+            if args.resume:
+                raise PipelineError('resume_journal_missing', '找不到原公司的运行记录；核对原批次目录后续跑')
             if any(folder.glob('*.xlsx')):
                 raise PipelineError('folder_has_files_without_journal', '目录含旧账单但无公司运行记录；请使用新批次，不推断本次完成')
+            if (state_root / ('.work-' + args.canonical_module)).exists() or (state_root / '.export-result.json').exists():
+                raise PipelineError('export_state_without_company_journal', '发现旧导出状态；核对原批次后续跑')
+            if output and (output.exists() or output.is_symlink()):
+                raise PipelineError('main_workbook_exists_before_merge', '交付目录已存在同名主表；请使用本轮批次路径')
             journal = {'version': 1, 'identity': identity, 'run_id': uuid.uuid4().hex,
                        'stage': 'new'}
             save(journal_path, journal)
+        folder.mkdir(parents=True, exist_ok=True)
         if getattr(args, 'recover_hosting_task_id', None) is not None and journal['stage'] != 'export_running':
             raise PipelineError('hosting_recovery_wrong_stage', 'hosting recovery only valid while resuming export_running')
         receipt_path = state_root / '.export-result.json'
@@ -842,22 +890,24 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             else:
                 journal['erp'] = {'skipped': 'not_exported_this_run','execution_status':'skipped','matching_status':'not_applicable'}
             journal['stage'] = 'erp_done'; save(journal_path, journal)
-        if merge_cmd and journal['stage'] in ('erp_done','merge_running'):
-            settlement = args.settlement_date or f'{args.write_off_start}_{args.write_off_end}'
-            planned_output = (args.output_dir.expanduser().resolve() if args.output_dir else folder.parent) / (args.company_name+'_'+settlement+'.xlsx')
-            if planned_output.exists():
+        merged_candidate = state_root / 'merged.xlsx'
+        if output and journal['stage'] in ('erp_done','merge_running'):
+            if output.exists() or output.is_symlink():
                 raise PipelineError('main_workbook_exists_before_merge', '合并前发现无已核实摘要的主表；可能合并中断或外部文件，停止以免覆盖，请核实恢复')
-            journal['stage'] = 'merge_running'; save(journal_path,journal)
-            rc = progress.call('merge', run, merge_cmd)
-            if rc:
-                return rc
-            settlement = args.settlement_date or f'{args.write_off_start}_{args.write_off_end}'
-            merged_output = (args.output_dir.expanduser().resolve() if args.output_dir else folder.parent) / (args.company_name+'_'+settlement+'.xlsx')
-            journal['merged_sha256'] = digest(merged_output)
+            journal.update(stage='merge_running', staged_merge=True)
+            save(journal_path, journal)
+            command = merge_cmd.copy()
+            if '--output-dir' in command:
+                at = command.index('--output-dir')
+                del command[at:at + 2]
+            with tempfile.TemporaryDirectory(prefix='merge-', dir=state_root) as attempt:
+                rc = progress.call('merge', run, command + ['--output-dir', attempt])
+                if rc:
+                    return rc
+                os.replace(Path(attempt) / output.name, merged_candidate)
+            journal['merged_sha256'] = digest(merged_candidate)
             journal['stage'] = 'merged'; save(journal_path, journal)
-        if merge_cmd:
-            settlement = args.settlement_date or f'{args.write_off_start}_{args.write_off_end}'
-            output = (args.output_dir.expanduser().resolve() if args.output_dir else folder.parent) / (args.company_name+'_'+settlement+'.xlsx')
+        if output:
             merge_script = resolve('淘工厂合并','taogongchang-merge','merge_excel.py')
             template = merge_script.parent.parent/'assets'/'盘算模板.xlsx'
             if not template.exists():
@@ -868,37 +918,33 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             if journal['stage'] == 'complete' and digest(output) != journal.get('main_sha256'):
                 raise PipelineError('main_workbook_modified', '已交付主表已被外部更改；不自动覆盖')
             if journal['stage'] == 'merged':
-                # Do not re-merge on engine failure; preserve the uncalculated main file.
-                if digest(output) != journal.get('merged_sha256'):
+                merged = merged_candidate if journal.get('staged_merge') else output
+                if digest(merged) != journal.get('merged_sha256'):
                     raise PipelineError('merged_workbook_modified', '合并主表无有效摘要或已被外部更改；不自动覆盖')
-                journal['validation'] = progress.call('inventory_validation', validation.validate_inventory, output,args.company_name,folder,template)
+                journal['validation'] = progress.call('inventory_validation', validation.validate_inventory, merged,args.company_name,folder,template)
                 enrichment = load_module(Path(__file__).with_name('delivery_enrichment.py'), 'delivery_enrichment')
-                journal['delivery'] = progress.call('delivery_recalculation', enrichment.enrich, output, journal.get('erp'),
+                journal['delivery'] = progress.call('delivery_recalculation', enrichment.enrich, merged, journal.get('erp'),
                     folder/fine_names[0] if fine_names else None, state_root, receipt=receipt,
                     progress=progress.set_stage, amount_audit=getattr(args, 'amount_audit', False))
-                journal['candidate_sha256'] = digest(journal['delivery']['candidate'])
+                candidate = Path(journal['delivery']['candidate'])
+                try:
+                    journal['key_amounts'] = progress.call('delivery_key_amounts', validation.validate_key_amounts, candidate)
+                except (ValueError, KeyError) as exc:
+                    raise PipelineError('key_amount_validation_failed', '关键金额来源或缓存无效') from exc
+                if journal['key_amounts'].get('ok') is not True:
+                    save(journal_path, journal)
+                    print(json.dumps({'key_amounts': journal['key_amounts']}, ensure_ascii=False), file=sys.stderr)
+                    raise PipelineError('key_amount_validation_failed', '关键金额合计与明细不一致')
+                if (journal['delivery'].get('validation_profile') != 'lean'
+                        or journal['validation'].get('ok') is not True):
+                    journal['validation'] = progress.call('final_validation', validation.validate_inventory, candidate,args.company_name,folder,template)
+                journal['candidate_sha256'] = digest(candidate)
                 journal['stage'] = 'delivery_prepared'; save(journal_path, journal)
             if journal['stage'] == 'delivery_prepared':
                 progress.set_stage('publication')
                 expected = journal['candidate_sha256']
-                current = digest(output)
-                if current != expected:
-                    if current != journal['merged_sha256']:
-                        raise PipelineError('main_workbook_modified_before_publish', '发布前主表已被外部更改；不自动覆盖')
-                    candidate = Path(journal['delivery']['candidate'])
-                    if digest(candidate) != expected:
-                        raise PipelineError('recalc_candidate_modified', '重算候选文件已变化；拒绝发布')
-                    import tempfile, shutil
-                    fd, name = tempfile.mkstemp(prefix='.delivery-',suffix='.xlsx',dir=output.parent)
-                    os.close(fd)
-                    temp = Path(name)
-                    try:
-                        shutil.copyfile(candidate,temp)
-                        if digest(output) != current:
-                            raise PipelineError('main_workbook_modified_during_publish', '发布时主表被外部更改')
-                        os.replace(temp,output)
-                    finally:
-                        temp.unlink(missing_ok=True)
+                original = None if journal.get('staged_merge') else journal['merged_sha256']
+                publish_workbook(output, Path(journal['delivery']['candidate']), expected, original)
                 journal['main_sha256'] = expected
                 journal['stage'] = 'enriched'; save(journal_path, journal)
             if journal['stage'] == 'enriched' and digest(output) != journal.get('main_sha256'):
@@ -906,7 +952,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
             # Lean deliveries reuse the pre-enrichment inventory check: cache-only
             # transfer preserves its cells and publication verifies its exact hash.
             # Legacy/interrupted journals without that evidence still get one check.
-            if (journal['stage'] != 'complete' and
+            if (journal['stage'] != 'complete' and not journal.get('key_amounts') and
                     (journal.get('delivery', {}).get('validation_profile') != 'lean'
                      or journal.get('validation', {}).get('ok') is not True)):
                 journal['validation'] = progress.call('final_validation', validation.validate_inventory, output,args.company_name,folder,template)

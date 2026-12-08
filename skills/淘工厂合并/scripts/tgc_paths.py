@@ -1,6 +1,7 @@
 """Shared output paths. Keep the copies in export, merge and pipeline identical."""
 import ctypes
 from pathlib import Path
+import re
 import sys
 import uuid
 
@@ -28,3 +29,12 @@ def _windows_downloads():
 def default_export_root():
     downloads = _windows_downloads() if sys.platform == 'win32' else Path.home() / 'Downloads'
     return downloads / '淘工厂导出'
+
+
+def company_path_component(name, period, *, fallback='未知公司'):
+    company = re.sub(r'[\\/:*?"<>|\s]+', '-', str(name).strip()) or fallback
+    return f'{company}_{period}'
+
+
+def workbook_path(directory, company, settlement):
+    return Path(directory).expanduser() / (company_path_component(company, settlement, fallback='未命名') + '.xlsx')

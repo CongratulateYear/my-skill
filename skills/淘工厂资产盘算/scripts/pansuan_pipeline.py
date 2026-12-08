@@ -307,14 +307,22 @@ def main(argv=None) -> int:
     if '--dry-run' in argv:
         sys.dont_write_bytecode = True
     if '--companies' in argv:
+        from context_recovery import SOURCE_REF_ERRORS
         from serial_batch import execute as execute_batch
         try:
             return execute_batch(argv, main)
         except (ValueError, OSError, KeyError, RuntimeError) as exc:
-            print(json.dumps({'summary': {'execution_status': 'failed',
+            code = error_code(exc)
+            summary = {
+                'execution_status': 'failed',
                 'conclusion': '流程未完成，需要处理后续跑',
                 'reason': 'serial_input_or_artifact_binding_failed',
-                'error_code': error_code(exc)}}, ensure_ascii=False))
+                'error_code': code,
+            }
+            if code in SOURCE_REF_ERRORS:
+                summary['error_detail'] = SOURCE_REF_ERRORS[code]
+                print(summary['error_detail'], file=sys.stderr)
+            print(json.dumps({'summary': summary}, ensure_ascii=False))
             return 2
 
     p = argparse.ArgumentParser(description="淘工厂资产盘算：登录闸门 → 导出 → 合并（单公司）",

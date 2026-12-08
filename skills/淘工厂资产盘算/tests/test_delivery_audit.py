@@ -127,6 +127,13 @@ class DeliveryAuditTests(unittest.TestCase):
         self.change("商品货款", "A2", "not money")
         self.assertTrue(audit.audit_workbook(self.path)["blocking"])
 
+    def test_key_amounts_compare_signed_details_to_total_and_reject_missing_cache(self):
+        self.assertEqual(audit.validate_key_amounts(self.path), {'ok': True, 'checked': 8, 'mismatches': []})
+        self.change('公司汇总', 'F3', '=100-20')
+        self.change('公司汇总', 'H3', 5)  # Incorrectly included the unassigned commission.
+        self.assertEqual(audit.validate_key_amounts(self.path),
+                         {'ok': False, 'checked': 8, 'mismatches': ['收入', '交易佣金']})
+
     def test_traceability_tamper_even_equal_net(self):
         self.change("费用归集辅助", "D2", "different-order")
         r = audit.audit_workbook(self.path)

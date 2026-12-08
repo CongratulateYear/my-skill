@@ -42,6 +42,37 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         result.stderr.decode('utf-8')
 
+    def test_serial_source_ref_reports_safe_startup_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix='tgc-source-ref-') as td:
+            batch = Path(td) / 'must-not-exist'
+            command = [sys.executable, str(SCRIPTS / 'pansuan_pipeline.py'),
+                       '--companies', '合成甲', '合成乙', '--batch-folder', str(batch),
+                       '--order-pay-start', '2026-09-01', '--order-pay-end', '2026-09-30',
+                       '--write-off-start', '2026-09-01', '--write-off-end', '2026-10-31']
+            for arguments, code, detail in (
+                (['--source-message-ref'], 'serial_source_ref_missing', '缺少消息编号'),
+                (['--source-message-ref', '--dry-run'], 'serial_source_ref_missing', '缺少消息编号'),
+                (['--source-message-ref', 'current-turn'], 'serial_source_ref_invalid', '格式无效'),
+            ):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run(command + arguments, capture_output=True,
+                                            encoding='utf-8', timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    summary = json.loads(result.stdout)['summary']
+                    self.assertEqual(summary['error_code'], code)
+                    self.assertIn('--source-message-ref', summary['error_detail'])
+                    self.assertIn(detail, summary['error_detail'])
+                    self.assertIn(summary['error_detail'], result.stderr)
+                    self.assertNotIn('current-turn', result.stdout + result.stderr)
+                    self.assertFalse(batch.exists())
+            for arguments in ([], ['--source-message-ref', 'm00123']):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run(command + ['--dry-run', *arguments], capture_output=True,
+                                            encoding='utf-8', timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(json.loads(result.stdout)['dry_run'])
+                    self.assertFalse(batch.exists())
+
     def test_missing_dependency_keeps_exit_two_and_utf8(self):
         code = (
             "import sys; from pathlib import Path; "

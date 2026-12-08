@@ -81,6 +81,7 @@ DIRECT = (
 )
 ACCOUNT = ("赔付追缴", "评价有礼", "客服服务费", "商业化账户充值提现")
 MANUAL = ("刷单金额", "直通车营销", "收入金额", "货款", "利润")
+KEY_PRODUCT_AMOUNTS = {"收入", "交易补贴", "交易佣金", "罚款"}
 HEADERS = ("范围", "项目", "商品ID", "来源依据", "独立预期", "实际/缓存", "差额", "状态", "说明", "核对坐标", "绝对容差", "阻断项")
 
 
@@ -118,6 +119,50 @@ def _records(ws, required):
         if headers.count(h) != 1:
             raise ValueError(f"{ws.title}: 必需列缺失或重复: {h}")
     return [(n, dict(zip(headers, row))) for n, row in enumerate(rows, 2) if any(x is not None for x in row)]
+
+
+def validate_key_amounts(path):
+    """Compare eight cached company totals with independent detail sums."""
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        categories = KEY_PRODUCT_AMOUNTS | set(ACCOUNT)
+        product_ids, total = set(), None
+        for _, row in _records(wb['公司汇总'], ('店铺', '商品ID', *sorted(categories))):
+            if row['店铺'] == '总计':
+                if total is not None:
+                    raise ValueError('公司汇总须恰有一行总计')
+                total = row
+            elif row['商品ID'] not in (None, ''):
+                product_ids.add(_id(row['商品ID']))
+        if total is None:
+            raise ValueError('公司汇总缺少总计')
+
+        checks = [entry for entry in DIRECT if entry[0] in KEY_PRODUCT_AMOUNTS]
+        checks += [(name, name, '账单金额', None, -1) for name in ACCOUNT]
+        mismatches = []
+        for category, sheet, amount_header, id_header, sign in checks:
+            rows = iter(wb[sheet].values)
+            headers = [str(value or '').strip() for value in next(rows, ())]
+            required = (amount_header, id_header) if id_header else (amount_header,)
+            if any(headers.count(header) != 1 for header in required):
+                raise ValueError(f'{sheet}缺少唯一金额或商品列')
+            amount_index = headers.index(amount_header)
+            id_index = headers.index(id_header) if id_header else None
+            expected = Decimal(0)
+            for row in rows:
+                amount = row[amount_index]
+                if amount in (None, '') or (id_index is not None and _id(row[id_index]) not in product_ids):
+                    continue
+                expected += _money(amount) * sign
+            try:
+                passed = abs(_money(total[category]) - expected) <= TOLERANCE
+            except ValueError:
+                passed = False
+            if not passed:
+                mismatches.append(category)
+        return {'ok': not mismatches, 'checked': len(checks), 'mismatches': mismatches}
+    finally:
+        wb.close()
 
 
 def _report(wb, cached, sources=None):

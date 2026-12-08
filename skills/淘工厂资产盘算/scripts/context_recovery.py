@@ -10,7 +10,13 @@ import json
 from pathlib import Path
 import re
 
+from company_run import PipelineError
+
 SOURCE_OPTION = '--source-message-ref'
+SOURCE_REF_ERRORS = {
+    'serial_source_ref_missing': '参数 --source-message-ref 缺少消息编号。没有可用编号时可省略该参数。',
+    'serial_source_ref_invalid': '参数 --source-message-ref 格式无效。需要小写 m 加 5 至 12 位数字，如 m00123。没有可用编号时可省略该参数。',
+}
 RUNTIME_OPTIONS = frozenset({'--browser', '--transport', '--erp-browser', '--erp-transport',
                              '--login-wait', '--heartbeat-interval'})
 STAGES = frozenset({'new', 'export_running', 'exported', 'erp_running',
@@ -27,11 +33,11 @@ def split_source_refs(argv):
             clean.append(argv[index])
             index += 1
             continue
-        if index + 1 >= len(argv):
-            raise ValueError('source message reference requires a message handle')
-        ref = argv[index + 1]
+        ref = argv[index + 1] if index + 1 < len(argv) else ''
+        if isinstance(ref, str) and (not ref or ref.startswith('--')):
+            raise PipelineError('serial_source_ref_missing')
         if not isinstance(ref, str) or re.fullmatch(r'm[0-9]{5,12}', ref) is None:
-            raise ValueError('source message reference must be a message handle')
+            raise PipelineError('serial_source_ref_invalid')
         if ref not in refs:
             refs.append(ref)
         index += 2
@@ -65,7 +71,10 @@ def load_context(path, bound):
     refs = record['source_message_refs']
     if record['version'] != 1 or record['binding_sha256'] != binding_digest(bound) or not isinstance(refs, list):
         raise ValueError('context recovery metadata does not match serial inputs')
-    return source_record(bound, refs, record.get('runtime_options'))
+    try:
+        return source_record(bound, refs, record.get('runtime_options'))
+    except PipelineError as exc:
+        raise ValueError('invalid stored source message references') from exc
 
 
 def load_source_refs(path, bound):

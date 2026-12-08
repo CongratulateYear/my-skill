@@ -3,7 +3,7 @@
 - `pansuan_pipeline.py --heartbeat-interval 15` 配置心跳间隔（秒），默认60；仅接受有限正数。此参数是诊断设置，不改变公司任务身份，续跑可调整。
 - 进度仅写 stderr，每条为独立 JSON 并立即 flush；stdout 保留公司最终结果 JSON，以及失败时筛选后的安全恢复诊断，不混入进度。
 - 进度结构：`type=pipeline_progress`，`event=stage|stage_completed|heartbeat|finished|failed`，`stage` 为固定安全阶段，`elapsed_seconds` 为本次调用耗时，`stage_elapsed_seconds` 为当前阶段耗时。不是百分比，也不是业务完成凭证。
-- 精简交付（2026-11-07用户选定）：仅一次 `inventory_validation`，再 `delivery_review` → `delivery_coverage` → `delivery_engine` → `delivery_cache_transfer` → `publication`。缓存工具内的原数据/公式/缓存验收保留，不重复openpyxl扫描。跳过额外对账准备、金额对账及重复最终结构扫描；旧阶段名仍留白名单供历史兼容。缺少结构验收证据的续跑仍补 `final_validation`。引擎子进程超时600秒。`delivery.validation_profile=lean`，`audit.status=not_performed, verified=null`，不将未执行的金额对账报告为通过。
+- 精简交付依次执行 `inventory_validation`、`delivery_review`、`delivery_coverage`、`delivery_engine`、`delivery_cache_transfer`、`delivery_key_amounts` 和 `publication`。默认检查 8 项关键金额合计，结果记入 `key_amounts`。完整审计用 `--amount-audit`，默认摘要为 `audit.status=not_requested`。缺少结构验收证据的历史续跑补 `final_validation`。引擎子进程超时 600 秒。
 - 后台心跳覆盖同步函数与子进程等待；异常或返回非零记 failed，正常返回记 finished，并停止心跳线程。此failed是本次调用退出事件，不代表业务必然失败；应读取最后summary.execution_status区分awaiting_agent/awaiting_user/failed。心跳只表示父编排仍存活，并不证明子进程在推进，不替代已有超时机制。已有 complete 续跑只核验，不会为显示完整阶段而重跑。
 - 进度不含公司、日期、路径、命令参数、认证、响应或异常文本。子进程原始 stdout/stderr 不转发，防止凭据或网络响应泄漏；仅失败时按业务字段白名单转呈恢复协议。dry-run 也不再回显完整命令参数。
 - ERP离线续跑：仅同公司同输入的显式续跑，调用真实核心`can_resume_offline`预检；已绑定待验收文件、已完成输出或不确定下载状态优先本地核验，跳过无法帮助恢复的ERP会话闸门。无效状态停止且安全报告，不回退登录或新建任务；实际ERP子进程仍在锁内重新验证全部绑定。首次普通导出仍执行会话闸门。

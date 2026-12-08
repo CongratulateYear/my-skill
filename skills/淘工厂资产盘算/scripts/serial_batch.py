@@ -8,8 +8,10 @@ import contextlib
 import io
 import json
 from pathlib import Path
+from unicodedata import normalize
 from company_run import export_support, locked, save, PipelineError
 from switch_session import probe
+from tgc_paths import company_path_component
 from tgc_runtime import runtime_for
 from context_recovery import split_source_refs, source_record, load_context, recovery_plan, RUNTIME_OPTIONS
 
@@ -49,8 +51,8 @@ def parse(argv):
     keys = [x for x in options if x.startswith('--')]
     if len(keys) != len(set(keys)):
         raise PipelineError('serial_option_duplicate', 'duplicate serial option')
-    import re
-    safe_names = [re.sub(r'[\\/:*?"<>|\s]+', '-', name.strip()) for name in companies]
+    safe_names = [normalize('NFC', company_path_component(name, '')).casefold()
+                  for name in companies]
     if len(set(safe_names)) != len(safe_names):
         raise PipelineError('serial_company_folder_collision', 'company folder names collide')
     return companies, options
@@ -92,10 +94,9 @@ def binding(companies, options):
 
 
 def company_paths(company, bound):
-    import re
     inputs = bound['inputs']
-    name = re.sub(r'[\\/:*?"<>|\s]+', '-', company.strip())
-    folder = Path(inputs['--batch-folder']) / (name + '_' + inputs['--write-off-start'] + '_' + inputs['--write-off-end'])
+    period = inputs['--write-off-start'] + '_' + inputs['--write-off-end']
+    folder = Path(inputs['--batch-folder']) / company_path_component(company, period)
     return folder, runtime_for(folder) / '.company-run.json'
 
 
@@ -160,6 +161,10 @@ def execute(argv, company_main):
             rc = company_main(['--company-name', company, *clean])
         if rc:
             return rc
+    folders = [company_paths(company, bound)[0] for company in companies]
+    resolved = {normalize('NFC', str(path.resolve())).casefold() for path in folders}
+    if len(resolved) != len(folders):
+        raise PipelineError('serial_company_folder_collision', 'company folder names collide')
     if '--dry-run' in options:
         print(json.dumps({'dry_run': True, 'company_count': len(companies), 'serial': True}))
         return 0
@@ -207,6 +212,7 @@ def execute(argv, company_main):
                         at = current.index(flag); del current[at:at + 2]
                 current = [x for x in current if x != '--recover-hosting-legacy-mtime']
             capture = io.StringIO()
+            start_checkpoint = None
             try:
                 with contextlib.ExitStack() as stack:
                     if not completed and index > 0:
@@ -218,6 +224,8 @@ def execute(argv, company_main):
                         needs_clean_login = (checkpoint_state.get('target') != company or
                                               checkpoint_state.get('phase') not in {'consumed', 'company_started'})
                         if record_logout:
+                            if not needs_clean_login:
+                                raise PipelineError('no_pending_company_switch', 'current company already started')
                             with probe(browser, transport, signed_out=True) as verified:
                                 if not verified:
                                     return handoff(results, companies, index, 'switch_logout_unverified',
@@ -232,11 +240,19 @@ def execute(argv, company_main):
                             if not stack.enter_context(probe(browser, transport, signed_out=False)):
                                 return handoff(results, companies, index, 'switch_login_unverified',
                                                'login_target_company_then_resume', context)
-                            save(checkpoint, {**expected, 'phase': 'company_started'})
+                            folder, company_journal = company_paths(company, bound)
+                            if (not company_journal.exists() and not folder.exists()
+                                    and not any(flag in current for flag in RECOVERY)):
+                                # Only an untouched company after a verified switch can start fresh.
+                                current.remove('--resume')
+                            start_checkpoint = (company_journal, {**expected, 'phase': 'company_started'})
                     with contextlib.redirect_stdout(capture):
                         rc = company_main(['--company-name', company, *current])
             except (KeyboardInterrupt, SystemExit):
                 rc = 2
+            finally:
+                if start_checkpoint and start_checkpoint[0].is_file():
+                    save(checkpoint, start_checkpoint[1])
             summary = None
             for line in capture.getvalue().splitlines():
                 try:

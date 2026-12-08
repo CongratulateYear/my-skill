@@ -33,7 +33,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from tgc_paths import default_export_root
+from tgc_paths import company_path_component, default_export_root, workbook_path
 # 合并内核已随本 skill 内置（源自 asset-inventory 的 pan_suan_builder.py +
 # 盘算模板.xlsx）；asset-inventory skill 若还在，其副本作为兼容回退。
 _SKILL_ROOT = Path(__file__).resolve().parents[1]
@@ -99,10 +99,6 @@ def find_spreadsheet_python() -> Path:
     raise RuntimeError("未找到可导入 openpyxl 的 Python；可用 CODEX_SPREADSHEET_PYTHON 指定")
 
 
-def safe_name(name: str) -> str:
-    return re.sub(r'[\\/:*?"<>|\s]+', "-", name.strip()) or "未命名"
-
-
 def normalize_settlement(value: str | None) -> str:
     """结算日期：单个 YYYY-MM-DD 或区间（_ 或 ~ 分隔）；没给用当天。"""
     if value is None or not value.strip():
@@ -121,11 +117,11 @@ def normalize_settlement(value: str | None) -> str:
 
 def locate_export_folder(export_root: Path, company: str, settlement: str) -> Path:
     """在导出根目录下定位 <公司>_<结算区间>/ 文件夹；找不到就列出可选项报错。"""
-    wanted = f"{safe_name(company)}_{settlement}"
+    wanted = company_path_component(company, settlement, fallback='未命名')
     exact = export_root / wanted
     if exact.is_dir():
         return exact
-    prefix = f"{safe_name(company)}_"
+    prefix = company_path_component(company, '', fallback='未命名')
     available = sorted(p.name for p in export_root.glob(f"{prefix}*/") if p.is_dir()) if export_root.is_dir() else []
     if available:
         raise ValueError(
@@ -166,7 +162,7 @@ def collect_sources(args: Any, settlement: str) -> tuple[list[Path], Path]:
                        if p.is_file() and p.suffix.lower() == ".xlsx" and not p.name.startswith("~$"))
         default_out = folder.parent
     out_dir = Path(args.output_dir).expanduser() if args.output_dir else default_out
-    out_path = (out_dir / f"{safe_name(args.company_name)}_{settlement}.xlsx").resolve()
+    out_path = workbook_path(out_dir, args.company_name, settlement).resolve()
     sources: list[Path] = []
     seen: set[Path] = set()
     for path in files:
@@ -273,7 +269,7 @@ def main() -> int:
         args.export_root = args.export_root or default_export_root()
     settlement = normalize_settlement(args.settlement_date)
     sources, out_dir = collect_sources(args, settlement)
-    out_path = out_dir.expanduser() / f"{safe_name(args.company_name)}_{settlement}.xlsx"
+    out_path = workbook_path(out_dir, args.company_name, settlement)
     out_resolved = out_path.resolve()
     sources = [s for s in sources if s.resolve() != out_resolved]
 

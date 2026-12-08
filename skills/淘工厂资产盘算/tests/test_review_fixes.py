@@ -111,10 +111,12 @@ class CanonicalInputTests(unittest.TestCase):
     def test_real_export_and_merge_boundaries_publish_normalized_path_and_resume(self):
         import shutil
         from openpyxl import load_workbook
+        from test_delivery_audit import cache_values
+        from delivery_audit import ACCOUNT, KEY_PRODUCT_AMOUNTS
         import delivery_enrichment as delivery
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve(); batch=root/'batch'; state=root/'runtime'
-            argv=['--company-name','测试','--module','所有流程','--batch-folder',str(batch),
+            argv=['--company-name','Demo Shop','--module','所有流程','--batch-folder',str(batch),
                 '--order-pay-start','2026-09-01','--order-pay-end','2026-09-30',
                 '--write-off-start','2026-10-01','--write-off-end','2026-10-31',
                 '--settlement-date','2026-09-01~2026-10-31']
@@ -132,9 +134,27 @@ class CanonicalInputTests(unittest.TestCase):
                     (work/'fixture.asset-inventory-state.json').write_text(json.dumps({
                         'completedModules':list(modules),'results':results}),encoding='utf-8')
                     return 0
-                calls.append('merge');return original_run(command)
+                calls.append('merge')
+                rc = original_run(command)
+                return rc or (2 if calls.count('merge') == 1 else 0)
             def recalc(source,destination,**kwargs):
-                shutil.copyfile(source,destination);return {'ok':True,'test_engine':True}
+                calls.append('recalc')
+                if calls.count('recalc') == 1:
+                    raise ValueError('simulated engine failure')
+                shutil.copyfile(source,destination)
+                workbook = load_workbook(destination)
+                sheet = workbook['公司汇总']
+                total = next(row for row in sheet.iter_rows(min_row=2) if row[0].value == '总计')
+                keys = KEY_PRODUCT_AMOUNTS | set(ACCOUNT)
+                values = {(workbook.index(sheet) + 1, cell.coordinate): 0 for cell in total
+                          if sheet.cell(1, cell.column).value in keys}
+                if calls.count('recalc') == 2:
+                    revenue = next(cell for cell in total if sheet.cell(1, cell.column).value == '收入')
+                    values[workbook.index(sheet) + 1, revenue.coordinate] = 1
+                workbook.close()
+                cache_values(destination, values)
+                return {'ok':True,'test_engine':True}
+            output=batch/'Demo-Shop_2026-09-01_2026-10-31.xlsx'
             with patch.object(tgc_runtime,'runtime_for',return_value=state), \
                  patch.object(pipeline,'startup_preflight'),patch.object(pipeline,'run_gate',return_value=(0,{'ok':True})), \
                  patch.object(pipeline,'run',side_effect=run),patch.object(delivery,'recalculate',side_effect=recalc), \
@@ -144,14 +164,23 @@ class CanonicalInputTests(unittest.TestCase):
                 def loader(path,name):
                     return delivery if name=='delivery_enrichment' else original_loader(path,name)
                 with patch.object(c,'load_module',side_effect=loader):
-                    self.assertEqual(pipeline.main(argv),0)
+                    self.assertEqual(pipeline.main(argv),2)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(pipeline.main(argv+['--resume']),2)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(pipeline.main(argv+['--resume']),2)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(json.loads((state/'.company-run.json').read_text())['key_amounts']['mismatches'], ['收入'])
                     self.assertEqual(pipeline.main(argv+['--resume']),0)
-            output=batch/'测试_2026-09-01_2026-10-31.xlsx'
+                    self.assertEqual(pipeline.main(argv+['--resume']),0)
             self.assertTrue(output.is_file())
-            self.assertEqual(calls,['download','merge'])
+            self.assertTrue((batch/'Demo-Shop_2026-10-01_2026-10-31').is_dir())
+            self.assertEqual(calls,['download','merge','merge','recalc','recalc','recalc'])
             journal=json.loads((state/'.company-run.json').read_text())
             self.assertEqual(journal['stage'],'complete')
             self.assertEqual(journal['main_sha256'],c.digest(output))
+            self.assertEqual(journal['receipt']['company_verification'], 'session_only')
+            self.assertEqual(journal['key_amounts'], {'ok': True, 'checked': 8, 'mismatches': []})
 
 
 class DownloadsTests(unittest.TestCase):

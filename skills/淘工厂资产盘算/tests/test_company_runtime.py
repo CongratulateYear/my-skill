@@ -6,7 +6,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import company_run as c
@@ -68,6 +68,19 @@ class RuntimeTests(unittest.TestCase):
             with patch.object(tgc_runtime, 'runtime_for', return_value=Path(td)/'internal'):
                 with self.assertRaisesRegex(ValueError, '旧版'):
                     c.execute(self.args(True), folder, ['export'], None, lambda _: self.fail('must not run'), None, None, None)
+
+    def test_resume_without_journal_never_starts_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder, runtime = Path(td)/'business', Path(td)/'runtime'
+            run, gate = Mock(), Mock()
+            with patch.object(tgc_runtime, 'runtime_for', return_value=runtime):
+                with self.assertRaises(c.PipelineError) as rejected:
+                    c.execute(self.args(True), folder, ['export'], None, run, gate, ['gate'], None)
+            self.assertEqual(rejected.exception.code, 'resume_journal_missing')
+            run.assert_not_called()
+            gate.assert_not_called()
+            self.assertFalse(folder.exists())
+            self.assertFalse(runtime.exists())
 
     def test_session_gate_preserves_erp_success_json(self):
         import importlib.util
