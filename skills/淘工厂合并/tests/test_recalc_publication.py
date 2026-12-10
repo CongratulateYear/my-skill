@@ -1,5 +1,6 @@
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,6 +34,25 @@ class RecalculationPublicationTests(unittest.TestCase):
         workbook.save(source)
         workbook.close()
         return source
+
+    def test_historical_periods_publish_separately_and_conflicts_stop_before_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outputs = []
+            for period in ('2026-01-01_2026-01-31', '2026-02-01_2026-02-28'):
+                folder = root / ('测试_' + period)
+                folder.mkdir()
+                self.write_source(folder)
+                cmd = [sys.executable, str(ROOT / 'scripts/merge_excel.py'),
+                       '--company-name', '测试', '--export-folder', str(folder)]
+                subprocess.run(cmd, check=True, capture_output=True)
+                output = root / (folder.name + '.xlsx')
+                outputs.append((output, output.read_bytes()))
+            conflict = subprocess.run(cmd + ['--settlement-date', '2026-01-01_2026-01-31'], capture_output=True)
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn('账期冲突', conflict.stderr.decode())
+            for path, original in outputs:
+                self.assertEqual(path.read_bytes(), original)
 
     def test_failed_recalculation_preserves_existing_output(self):
         for failure in (RuntimeError('Kit unavailable'), RuntimeError('cache audit failed'), False):

@@ -424,11 +424,28 @@ class RecoveryTests(unittest.TestCase):
         entry['phase'] = 'creating'
         self.assertEqual(bound, state)
 
+    def test_known_hosting_id_found_on_later_page(self):
+        key = 'all-item-effects-export'
+        bill.create_tracked_task(self.args, key, self.dates, None, lambda: {'taskId': 'HOST_1'})
+        self.reload()
+        pages = [[{'taskId': 'OTHER', 'taskStatus': 'FINISHED'}],
+                 [{'taskId': 'HOST_1', 'taskStatus': 'FINISHED', 'fileUrl': 'https://offline.invalid/right'}], []]
+        def post(session, url, headers, payload):
+            return 200, {'data': pages[payload['pageNo'] - 1]}
+        with patch.object(bill, 'post', side_effect=post), patch.object(bill.time, 'sleep'), \
+             patch.object(bill, 'get_json', side_effect=AssertionError('unexpected creation')), \
+             patch.object(bill, 'download_and_extract', return_value=([], [])) as download:
+            self.assertEqual(self.execute(key)['taskId'], 'HOST_1')
+            self.assertEqual(download.call_args.args[0], 'https://offline.invalid/right')
+
     def test_missing_hosting_id_never_falls_back_to_latest(self):
         key = 'all-item-effects-export'
         bill.create_tracked_task(self.args, key, self.dates, None, lambda: {'taskId': 'HOST_1'})
         self.reload()
-        with patch.object(bill, 'post', return_value=(200, {'data': [{'taskId': 'OTHER', 'taskStatus': 'FINISHED', 'fileUrl': 'https://offline.invalid/wrong'}]})), patch.object(bill.time, 'sleep'), patch.object(bill, 'download_and_extract') as download, self.assertRaises(TimeoutError):
+        records = [{'taskId': 'OTHER', 'taskStatus': 'FINISHED', 'fileUrl': 'https://offline.invalid/wrong'}]
+        def post(session, url, headers, payload):
+            return 200, {'data': records if payload['pageNo'] == 1 else []}
+        with patch.object(bill, 'post', side_effect=post), patch.object(bill.time, 'sleep'), patch.object(bill, 'download_and_extract') as download, self.assertRaises(TimeoutError):
             self.execute(key)
         download.assert_not_called()
 

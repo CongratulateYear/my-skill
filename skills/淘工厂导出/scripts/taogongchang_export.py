@@ -19,6 +19,7 @@ import argparse
 import builtins
 import functools
 import stat
+from datetime import date
 
 # GUI/pipe execution is not a terminal: progress must not wait for buffer fill.
 print = functools.partial(builtins.print, flush=True)
@@ -101,6 +102,30 @@ def folder_name(company: str, start: str | None, end: str | None) -> str:
     """Public company/date folder naming helper (no filesystem side effects)."""
     suffix = f"{start}_{end}" if start and end else "未给日期"
     return company_path_component(company, suffix)
+
+
+def validate_module_dates(args: argparse.Namespace, module: str) -> None:
+    """Validate supplied ranges and enforce the selected module’s date requirements."""
+    for prefix in ("order_pay", "write_off"):
+        start, end = (getattr(args, prefix + suffix) for suffix in ("_start", "_end"))
+        if bool(start) != bool(end):
+            raise ValueError(f"{prefix} 的开始和结束日期必须同时提供")
+        if start:
+            try:
+                if not all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) for value in (start, end)):
+                    raise ValueError("日期格式须为 YYYY-MM-DD")
+                if date.fromisoformat(start) > date.fromisoformat(end):
+                    raise ValueError("开始日期不能晚于结束日期")
+            except ValueError as exc:
+                raise ValueError(f"{prefix} 日期无效：{exc}") from exc
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_export_download", DOWNLOAD_SCRIPT)
+    downloader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(downloader)
+    keys = list(MODULE_DISPLAY_NAMES) if module == "all" else [module]
+    for key in keys:
+        downloader.module_date_filters(args, {}, downloader.MODULES[key])
 
 
 def build_folder(output_root: Path, company: str, args: argparse.Namespace) -> Path:
@@ -331,17 +356,10 @@ def main(argv=None, *, lock_ownership=None, download_run=None) -> int:
         print("错误：--module 必须是已知流程", file=sys.stderr)
         return 2
 
-    # Pure local date validation before creating/quarantining any directory.
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("_export_download", DOWNLOAD_SCRIPT)
-    downloader = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(downloader)
-    keys = list(MODULE_DISPLAY_NAMES) if module == "all" else [module]
-    for key in keys:
-        try:
-            downloader.module_date_filters(args, {}, downloader.MODULES[key])
-        except ValueError as exc:
-            p.error(str(exc))
+    try:
+        validate_module_dates(args, module)
+    except ValueError as exc:
+        p.error(str(exc))
 
     args.output_root = args.output_root or args.batch_folder or default_export_root()
     folder = build_folder(args.output_root, args.company_name, args)

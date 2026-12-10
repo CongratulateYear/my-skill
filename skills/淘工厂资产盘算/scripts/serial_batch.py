@@ -95,7 +95,8 @@ def binding(companies, options):
 
 def company_paths(company, bound):
     inputs = bound['inputs']
-    period = inputs['--write-off-start'] + '_' + inputs['--write-off-end']
+    date_key = '--write-off' if '--write-off-start' in inputs else '--order-pay'
+    period = inputs[date_key + '-start'] + '_' + inputs[date_key + '-end']
     folder = Path(inputs['--batch-folder']) / company_path_component(company, period)
     return folder, runtime_for(folder) / '.company-run.json'
 
@@ -157,9 +158,10 @@ def execute(argv, company_main):
     if '--dry-run' not in clean:
         clean.append('--dry-run')
     for company in companies:
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as checks:
             rc = company_main(['--company-name', company, *clean])
         if rc:
+            print(checks.getvalue(), end='')
             return rc
     folders = [company_paths(company, bound)[0] for company in companies]
     resolved = {normalize('NFC', str(path.resolve())).casefold() for path in folders}

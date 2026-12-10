@@ -71,7 +71,7 @@ class PreflightTests(unittest.TestCase):
              patch.object(Path, 'mkdir', side_effect=AssertionError('dry-run wrote')), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(p.main(), 0)
-        preflight.assert_not_called()
+        self.assertTrue(preflight.call_args.kwargs['dry_run'])
         execute.assert_not_called()
         run.assert_not_called()
 
@@ -88,10 +88,32 @@ class PreflightTests(unittest.TestCase):
         execute.assert_not_called()
         gate.assert_not_called()
 
+    def test_payment_only_penalty_and_optional_erp(self):
+        import serial_batch
+        with tempfile.TemporaryDirectory() as td:
+            options = ['--batch-folder', td, '--mode', 'export', '--module', '罚款',
+                       '--order-pay-start', '2026-09-01', '--order-pay-end', '2026-09-30', '--dry-run']
+            with patch.object(p, 'resolve_skill_script', return_value=Path(td) / 'missing-erp.py'), \
+                 patch('tempfile.TemporaryFile', side_effect=AssertionError('dry-run wrote')), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(p.main(['--companies', '甲', '乙', *options]), 0)
+                self.assertEqual(p.main(['--company-name', '甲', *options, '--fine-product-source', 'jushuitan']), 2)
+                folder, _ = serial_batch.company_paths('甲', serial_batch.binding(['甲'], options))
+                self.assertEqual(folder.name, '甲_2026-09-01_2026-09-30')
+                with self.assertRaises(SystemExit):
+                    p.main(['--company-name', '甲', *options, '--module', 'all'])
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_packaged_fine_workbook_helpers_are_identical(self):
+        skills = Path(__file__).resolve().parents[2]
+        helper = Path('scripts/fine_workbook.py')
+        self.assertEqual((skills / '淘工厂资产盘算' / helper).read_bytes(),
+                         (skills / '淘工厂聚水潭' / helper).read_bytes())
+
     def test_preflight_missing_dependency_fails_before_execute(self):
         with patch.object(p, 'resolve_skill_script', return_value=Path('missing-jushuitan.py')):
             with self.assertRaisesRegex(ValueError, '启动预检'):
-                p.startup_preflight(Path('.'), Path('.'), merge_required=False)
+                p.startup_preflight(Path('.'), Path('.'), merge_required=False, fine_source='jushuitan')
 
 
 class FlushedStream(io.StringIO):

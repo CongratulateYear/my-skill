@@ -16,7 +16,7 @@ description: 将多个淘工厂账单Excel合并为盘算工作簿，包含固�
 ## 输入（全部来自用户消息，缺了先问，不要自行编造）
 
 1. **公司名称**（`--company-name`）：取用户消息原文（如「埔鸣」）；用于输出文件命名，并写入公司汇总「店铺」列。
-2. **结算日期**（`--settlement-date`）：`YYYY-MM-DD` 单日或 `YYYY-MM-DD_YYYY-MM-DD` 区间（`~` 分隔也接受）；**用户没给就用当天日期**。
+2. **结算日期**（`--settlement-date`）：`YYYY-MM-DD` 单日或 `YYYY-MM-DD_YYYY-MM-DD` 区间（`~` 分隔也接受）；省略时从明确指定的本次标准公司目录（或所选文件的标准公司父目录）读取。多个来源账期不同、显式日期与来源账期冲突或无法确定账期时，请用户核实后再运行。
 3. **文件来源（二选一）**：
    - 用户直接给文件：`--files 路径1 路径2 …`
    - 「淘工厂导出」生成的文件夹：默认 `--export-root <系统下载目录>/淘工厂导出`（Windows解析系统重定向位置），脚本按 `<公司名称>_<结算日期>` 自动定位公司文件夹。
@@ -43,7 +43,7 @@ python3 "$SKILL_DIR/scripts/merge_excel.py" \
   --settlement-date 2026-09-01_2026-10-31 \
   --files /path/交易佣金.xlsx /path/商品贷款.xlsx
 
-# 方式2：合并「淘工厂导出」生成的文件夹（结算日期没给 → 当天）
+# 方式2：合并「淘工厂导出」生成的文件夹（按给定结算区间定位）
 python3 "$SKILL_DIR/scripts/merge_excel.py" \
   --company-name 埔鸣 \
   --settlement-date 2026-09-01_2026-10-31

@@ -11,7 +11,7 @@
    自动定位 <公司名称>_<结算日期>/ ；或 --export-folder 直接指定文件夹）
 
 输出：<输出目录>/<公司名称>_<结算日期>.xlsx
-- 结算日期：用户给（YYYY-MM-DD 或区间）；没给用当天。
+- 结算日期：用户给（YYYY-MM-DD 或区间）；缺省从本次标准公司目录读取。
 - 输出目录默认：方式2=公司导出文件夹的父目录（主表与原始文件夹并列）；方式1=第一个文件所在目录。
 - 公司名称写入「公司汇总」店铺列。
 
@@ -100,9 +100,9 @@ def find_spreadsheet_python() -> Path:
 
 
 def normalize_settlement(value: str | None) -> str:
-    """结算日期：单个 YYYY-MM-DD 或区间（_ 或 ~ 分隔）；没给用当天。"""
+    """结算日期：单个 YYYY-MM-DD 或区间（_ 或 ~ 分隔）；缺省从本次标准公司目录读取。"""
     if value is None or not value.strip():
-        return date.today().isoformat()
+        raise ValueError("请提供结算日期 --settlement-date 或指定本次标准公司导出目录")
     parts = [p.strip() for p in re.split(r"[~_]+", value.strip()) if p.strip()]
     if not parts or len(parts) > 2 or not all(DATE_RE.match(p) for p in parts):
         raise ValueError(
@@ -113,6 +113,36 @@ def normalize_settlement(value: str | None) -> str:
     if len(dates) == 2 and dates[0] > dates[1]:
         raise ValueError(f"结算日期开始日期不得晚于结束日期：{value!r}")
     return "_".join(parts)
+
+
+def resolve_settlement(args: Any) -> str:
+    explicit = normalize_settlement(args.settlement_date) if args.settlement_date else None
+    if args.files:
+        folders = {Path(path).expanduser().resolve().parent for path in args.files}
+    elif args.export_folder:
+        folders = {Path(args.export_folder).expanduser().resolve()}
+    else:
+        folders = set()
+    prefix = company_path_component(args.company_name, '', fallback='未命名')
+    settlement = explicit
+    for folder in sorted(folders):
+        suffix = folder.name.removeprefix(prefix)
+        if not (folder.name.startswith(prefix) and
+                re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:_\d{4}-\d{2}-\d{2})?", suffix)):
+            if explicit:
+                continue
+            raise ValueError("无法从来源目录确定账期，请提供 --settlement-date")
+        period = normalize_settlement(suffix)
+        if settlement:
+            start, _, end = settlement.partition('_')
+            other_start, _, other_end = period.partition('_')
+            if (start, end or start) != (other_start, other_end or other_start):
+                raise ValueError("来源目录与指定结算日期或其他来源的账期冲突，请核实")
+        else:
+            settlement = period
+    if not settlement:
+        raise ValueError("请提供 --settlement-date 或指定本次标准公司导出目录")
+    return settlement
 
 
 def locate_export_folder(export_root: Path, company: str, settlement: str) -> Path:
@@ -251,7 +281,7 @@ def main() -> int:
 
     p = argparse.ArgumentParser(description="淘工厂合并：流程 xlsx 合并成盘算式工作簿（公司汇总+各流程Sheet）")
     p.add_argument("--company-name", required=True, help="公司/店铺名称，取用户消息原文；写入公司汇总「店铺」列")
-    p.add_argument("--settlement-date", help="结算日期 YYYY-MM-DD 或 YYYY-MM-DD_YYYY-MM-DD；缺省用当天")
+    p.add_argument("--settlement-date", help="结算日期 YYYY-MM-DD 或 YYYY-MM-DD_YYYY-MM-DD；缺省从本次标准公司目录读取")
     p.add_argument("--files", nargs="+", type=str, help="用户直接给的文件路径（与导出文件夹二选一）")
     p.add_argument("--export-root", type=Path, default=None,
                    help="淘工厂导出的输出根目录（默认系统下载目录/淘工厂导出）")
@@ -267,7 +297,7 @@ def main() -> int:
 
     if not (args.files or args.export_folder or args.batch_folder):
         args.export_root = args.export_root or default_export_root()
-    settlement = normalize_settlement(args.settlement_date)
+    settlement = resolve_settlement(args)
     sources, out_dir = collect_sources(args, settlement)
     out_path = workbook_path(out_dir, args.company_name, settlement)
     out_resolved = out_path.resolve()

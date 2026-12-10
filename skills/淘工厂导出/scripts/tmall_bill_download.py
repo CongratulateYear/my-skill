@@ -1627,6 +1627,9 @@ def execute_export_module(
         _, status_response = post(session, f"{HOSTING_BASE}/task/pageListDownloadTask", headers, poll_payload)
         matches = [item for item in hosting_task_records(status_response)
                    if hosting_task_id(item) == created_task_id]
+        if not matches:
+            matches = [item for item in hosting_complete_records(session, headers)
+                       if hosting_task_id(item) == created_task_id]
         if len(matches) > 1:
             raise ValueError("hosting 列表包含重复任务编号，拒绝选择首条")
         record = matches[0] if matches else None

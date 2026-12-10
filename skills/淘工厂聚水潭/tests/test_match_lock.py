@@ -27,7 +27,7 @@ class MatchLockTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             lock = Path(td) / 'fine.xlsx.lock'
             code = ("import importlib.util,sys; from pathlib import Path; "
-                    "s=importlib.util.spec_from_file_location('lock_child',sys.argv[1]); "
+                    "sys.path.insert(0,str(Path(sys.argv[1]).parent)); s=importlib.util.spec_from_file_location('lock_child',sys.argv[1]); "
                     "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
                     "held=m._lock_output(Path(sys.argv[2])); "
                     "print('locked',flush=True); sys.stdin.read()")

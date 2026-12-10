@@ -35,37 +35,38 @@ DEPENDENCIES = [
 from tgc_paths import default_export_root
 
 
-def check_dependencies() -> None:
+def check_dependencies(merge_required=True) -> None:
     missing = [
         f"  {name}：{script}（应位于 {script.parent.parent}）"
-        for name, script in DEPENDENCIES
+        for name, script in (DEPENDENCIES if merge_required else DEPENDENCIES[:2])
         if not script.is_file()
     ]
     if missing:
         print(
             "缺少依赖 skill，本 skill 无法运行：\n" + "\n".join(missing)
-            + "\n「淘工厂资产盘算」与 淘工厂登录/淘工厂导出/淘工厂合并 是一套，"
-            "安装本 skill 时必须同时安装这三个依赖 skill，请补装后重跑。",
+            + "\n请补齐本次运行所需组件后重跑。",
             file=sys.stderr,
         )
         raise SystemExit(2)
 
 
-def startup_preflight(company_folder, output_dir, *, merge_required):
-    """One local preflight before journals/login/export; never changes ACLs.
-
-    Probe existing destination ancestors with automatically removed temporary
-    files, not business directories. This is not a guarantee against later races.
-    Dry-run deliberately never calls this function.
-    """
+def startup_preflight(company_folder, output_dir, *, merge_required, fine_source=None, dry_run=False):
+    """Check selected local dependencies. Only a real run probes destination writes."""
     import os
     import tempfile
     from openpyxl import load_workbook
     from company_run import load_module, PipelineError
     from tgc_runtime import runtime_for
 
-    erp = resolve_skill_script('淘工厂聚水潭', 'taogongchang-jushuitan', 'jushuitan.py')
-    required = [erp, erp.with_name('jst_export.py'), erp.with_name('jst_scope_approval.py')]
+    required = []
+    if fine_source:
+        required.append(Path(__file__).with_name('fine_workbook.py'))
+    if fine_source == 'taogongchang':
+        required.append(Path(__file__).with_name('fine_product_lookup.py'))
+    if fine_source == 'jushuitan':
+        erp = resolve_skill_script('淘工厂聚水潭', 'taogongchang-jushuitan', 'jushuitan.py')
+        required.extend(erp.with_name(name) for name in (
+            'jushuitan.py', 'jst_match.py', 'fine_workbook.py', 'jst_session.py', 'jst_export.py', 'jst_scope_approval.py'))
     if merge_required:
         merge = load_module(DEPENDENCIES[2][1], 'tgc_preflight_merge')
         required += [merge.PAN_SUAN_BUILDER, merge.PAN_SUAN_TEMPLATE,
@@ -94,6 +95,8 @@ def startup_preflight(company_folder, output_dir, *, merge_required):
                 raise PipelineError('preflight_template_invalid', '启动预检：模板结构无效')
         finally:
             workbook.close()
+    if dry_run:
+        return
     checked = set()
     for destination in (Path(company_folder), Path(output_dir), runtime_for(company_folder)):
         ancestor = destination.expanduser().resolve()
@@ -355,7 +358,7 @@ def main(argv=None) -> int:
     p.add_argument("--bridge-url")
     p.add_argument("--batch-folder", type=Path, help="多公司共用的批次总目录；各公司仍严格串行")
     p.add_argument("--output-dir", type=Path, help="显式覆盖合并输出目录；默认与公司导出文件夹并列（导出根或批次总目录）")
-    p.add_argument("--dry-run", action="store_true", help="离线显示执行命令，不登录、不导出、不写文件")
+    p.add_argument("--dry-run", action="store_true", help="离线校验参数、本次组件与合并所需模板和重算引擎，显示执行计划")
     p.add_argument("--erp-transport", choices=["auto", "cookie", "playwright", "bridge"], default="auto")
     p.add_argument("--erp-expect-company", help="用户明确指定的ERP公司，不从淘工厂简称推断")
     p.add_argument("--erp-browser", default="auto")
@@ -390,19 +393,6 @@ def main(argv=None) -> int:
     if (not args.company_name.strip() or re.search(r'[\\/:*?"<>|]', args.company_name)
             or args.company_name in ('.', '..') or args.company_name.endswith(('.', ' '))):
         p.error("公司名称为空或含不安全文件名字符")
-    # Validate supplied dates before login, network requests, or directory writes.
-    for prefix in ("order_pay", "write_off"):
-        start, end = (getattr(args, prefix + suffix) for suffix in ("_start", "_end"))
-        if bool(start) != bool(end):
-            p.error(f"{prefix} 的开始和结束日期必须同时提供")
-        if start:
-            try:
-                if not all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) for value in (start, end)):
-                    raise ValueError("日期格式须为 YYYY-MM-DD")
-                if date.fromisoformat(start) > date.fromisoformat(end):
-                    raise ValueError("开始日期不能晚于结束日期")
-            except ValueError as exc:
-                p.error(f"{prefix} 日期无效：{exc}")
     if args.settlement_date:
         parts = re.split(r"[~_]", args.settlement_date.strip())
         try:
@@ -415,13 +405,11 @@ def main(argv=None) -> int:
             p.error(f"--settlement-date 无效：{exc}")
     if args.settlement_date:
         args.settlement_date = '_'.join(parts)
-    if not args.order_pay_start or not args.write_off_start:
-        p.error("支付和结算日期区间均须提供")
     args.export_root = (args.export_root or args.batch_folder or default_export_root()).expanduser().resolve()
     if args.batch_folder:
         args.batch_folder = args.batch_folder.expanduser().resolve()
 
-    check_dependencies()
+    check_dependencies(merge_required=False)
     ensure_login, export_script, merge_script = (str(script) for _, script in DEPENDENCIES)
     module = str(args.module).strip()
 
@@ -462,6 +450,10 @@ def main(argv=None) -> int:
     if args.canonical_module not in {"all", *layout.MODULE_DISPLAY_NAMES}:
         p.error("未知流程")
     module = args.canonical_module
+    try:
+        layout.validate_module_dates(args, module)
+    except ValueError as exc:
+        p.error(str(exc))
     args.module = module
     is_all_module = module == "all"
     at = export_cmd.index("--module")
@@ -470,6 +462,7 @@ def main(argv=None) -> int:
 
     # 3) 合并：仅 full + 全部流程 时执行
     if args.mode == "full" and is_all_module:
+        check_dependencies()
         settlement = (
             args.settlement_date
             or (f"{args.write_off_start}_{args.write_off_end}"
@@ -495,32 +488,33 @@ def main(argv=None) -> int:
     else:
         print("export 模式：不合并；需要合并时跑「淘工厂合并」skill")
 
-    if args.dry_run:
-        print("DRY RUN: 登录 → 导出 → 本次有效罚款商品回填 → 一次严格合并 → 待核查页 → 公式重算 → 校验发布")
-        print('DRY RUN: export（参数不回显）')
-        if merge_cmd:
-            print('DRY RUN: strict merge（参数不回显）')
-        return 0
     from company_run import execute
+    business_started = False
     try:
-        startup_preflight(company_folder,
-                          args.output_dir or company_folder.parent,
-                          merge_required=merge_cmd is not None)
+        startup_preflight(company_folder, args.output_dir or company_folder.parent,
+                          merge_required=merge_cmd is not None, dry_run=args.dry_run,
+                          fine_source=args.fine_product_source if module in ('all', 'punishment-data') else None)
+        if args.dry_run:
+            print('DRY RUN: export（参数与本次依赖预检通过）')
+            if merge_cmd:
+                print('DRY RUN: strict merge（模板与重算依赖已检查）')
+            return 0
         # One company/run owns the memory-only cookie scope; all children inherit it.
         login_scripts = str(Path(ensure_login).parent)
         if login_scripts not in sys.path:
             sys.path.insert(0, login_scripts)
         from playwright_session import SessionScope
         with SessionScope():
+            business_started = True
             return execute(args, company_folder, export_cmd, merge_cmd, run, run_gate,
                            gate_cmd, resolve_skill_script, export_run=run_export)
     except (ValueError, OSError, KeyError, ImportError, RuntimeError) as exc:
         # Exceptions can contain child/network values or user-supplied paths:
         # only the fixed error_code enumeration leaves this process.
         code = error_code(exc)
-        print(f'流水线未完成（{code}）；保留成果，同批次 --resume；请核实阶段状态', file=sys.stderr, flush=True)
+        print(f'流水线未完成（{code}），请核实阶段状态', file=sys.stderr, flush=True)
         print(json.dumps({'summary': {'execution_status': 'failed', 'company': args.company_name,
-            'conclusion': '流程未完成，需要处理后续跑', 'resume_required': True,
+            'conclusion': '流程未完成，需要处理后续跑', 'resume_required': args.resume or (not args.dry_run and business_started),
             'reason': 'input_artifact_or_dependency_validation_failed',
             'error_code': code}}, ensure_ascii=False), flush=True)
         return 2

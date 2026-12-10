@@ -679,8 +679,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 if len(fine_names) != 1:
                     raise PipelineError('fine_workbook_not_unique', '本次罚款必须有唯一可核实Excel')
                 fine = folder/fine_names[0]
-                jst_script = resolve('淘工厂聚水潭','taogongchang-jushuitan','jushuitan.py')
-                matcher = load_module(jst_script.with_name('jst_match.py'), 'chain_match')
+                matcher = load_module(Path(__file__).with_name('fine_workbook.py'), 'chain_match')
                 inspect_quality = getattr(matcher, 'inspect_fine_quality', None)
                 quality = (inspect_quality(fine) if inspect_quality else
                            {'total_rows': None, 'no_order_id_rows': None, 'status': 'unavailable'})
@@ -785,7 +784,7 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                                 'matching': {k:result[k] for k in ('sheet','report','counts','reason_counts','review_amount','review_amount_known_rows','review_amount_unknown_rows') if k in result}}
                             journal['stage'] = 'tgc_lookup_done'; save(journal_path, journal)
                     elif enrichment_mode == 'jushuitan':
-                        ids = progress.call('fine_verification', matcher.extract_order_ids, fine)
+                        jst_script = resolve('淘工厂聚水潭','taogongchang-jushuitan','jushuitan.py')
                         journal['stage'] = 'erp_running'; save(journal_path, journal)
                         command = [sys.executable, str(jst_script), '--shop-name', args.company_name,
                                    '--fine-file', str(fine), '--trigger', 'fine-export',
@@ -901,10 +900,14 @@ def _execute(args, folder, export_cmd, merge_cmd, run, gate, gate_cmd, resolve, 
                 at = command.index('--output-dir')
                 del command[at:at + 2]
             with tempfile.TemporaryDirectory(prefix='merge-', dir=state_root) as attempt:
+                # Build against the actual source period, then publish under the bound output label.
+                source_period = f'{args.write_off_start}_{args.write_off_end}'
+                if '--settlement-date' in command:
+                    command[command.index('--settlement-date') + 1] = source_period
                 rc = progress.call('merge', run, command + ['--output-dir', attempt])
                 if rc:
                     return rc
-                os.replace(Path(attempt) / output.name, merged_candidate)
+                os.replace(workbook_path(attempt, args.company_name, source_period), merged_candidate)
             journal['merged_sha256'] = digest(merged_candidate)
             journal['stage'] = 'merged'; save(journal_path, journal)
         if output:

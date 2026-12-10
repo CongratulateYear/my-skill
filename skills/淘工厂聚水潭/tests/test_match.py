@@ -369,12 +369,13 @@ class MatchingTests(unittest.TestCase):
     def test_validation_failure_cleans_temp_and_lock_original_intact(self):
         self.fixtures()
         original = self.fine.read_bytes()
-        real_loader = m.load_workbook
+        import fine_workbook
+        real_loader = fine_workbook.load_workbook
         def fail_temp(path, *args, **kwargs):
             if isinstance(path, Path) and path.name.startswith('.'):
                 raise OSError('synthetic reopen failure')
             return real_loader(path, *args, **kwargs)
-        with patch.object(m, 'load_workbook', side_effect=fail_temp):
+        with patch.object(fine_workbook, 'load_workbook', side_effect=fail_temp):
             with self.assertRaisesRegex(OSError, 'synthetic reopen failure'):
                 self.match()
         self.assertEqual(self.fine.read_bytes(), original)
@@ -383,11 +384,11 @@ class MatchingTests(unittest.TestCase):
     def test_write_and_replace_failure_original_intact(self):
         self.fixtures()
         original = self.fine.read_bytes()
-        with patch.object(m.zipfile.ZipFile, 'writestr', side_effect=OSError('synthetic write failure')):
+        with patch.object(zipfile.ZipFile, 'writestr', side_effect=OSError('synthetic write failure')):
             with self.assertRaisesRegex(OSError, 'synthetic write failure'):
                 self.match()
         self.assertEqual(self.fine.read_bytes(), original)
-        with patch.object(m.os, 'replace', side_effect=OSError('synthetic replace failure')):
+        with patch('os.replace', side_effect=OSError('synthetic replace failure')):
             with self.assertRaisesRegex(OSError, 'synthetic replace failure'):
                 self.match()
         self.assertEqual(self.fine.read_bytes(), original)
