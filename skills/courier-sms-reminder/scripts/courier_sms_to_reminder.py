@@ -1,140 +1,153 @@
 #!/usr/bin/env python3
+"""Parse one courier notification and create a new iOS reminder."""
 import argparse
 import json
 import re
 import subprocess
 import sys
-from typing import List, Optional
+from pathlib import Path
 
-# ── 匹配规则 ──
-LOCATION_RE = re.compile(r'(东苑|西区\d+|金星|七一)')
-PICKUP_RE = re.compile(r'\d+-\d+-\d+')
-COURIER_PREFIX_RE = re.compile(r'^【([^】]+)】')
-DOOR_DELIVERY_KW = ('送货上门', '送货上门服务')
-TRIGGER_KW = ('快递', '取件码', '取件', '家门口', '取货')
-
-
-def run_cmd(args: List[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True)
+LOCATION_RE = re.compile(r'东苑|西区[0-9]+|金星|七一')
+PREFIX_RE = re.compile(r'^【([^】\n]+)】')
+PICKUP_RE = re.compile(r'(?<![0-9-])([0-9]+-[0-9]+-[0-9]+)(?![0-9-])')
+ACTION_RE = re.compile(r'取件|取货|提货|自提|送货上门|家门口|已到站|已入库|已送达|已到达|已送到|已放至|已放在|已到')
+CONTEXT_RE = re.compile(r'快递|速递|物流|驿站|快件|包裹|快运|快柜|快递柜|丰巢|菜鸟|自提点|运单号|取货点|取件点|拼多多|订单|商品')
+DOOR_RE = re.compile(r'(?<!不)(?<!不支持)(?<!未)(?<!可申请)(?<!如需)(?:送货上门|家门口)')
+INSTRUCTION_RE = re.compile(r'(?:凭|使用|出示|核对|提供|用)([^，。；\n]{0,36}?)(?:取件|取货|提货|领取|自提)')
 
 
-def get_clipboard() -> Optional[str]:
-    p = run_cmd(["/usr/local/bin/apple-clipboard", "get", "-q"])
-    if p.returncode == 0 and p.stdout.strip():
-        return p.stdout.strip()
-    return None
+def get_courier_prefix(text):
+    match = PREFIX_RE.match(text.strip())
+    return match.group(1).strip() if match else None
 
 
-def ensure_list_exists(list_name: str) -> bool:
-    p = run_cmd(["/usr/local/bin/apple-reminders", "list", "--list", list_name, "--limit", "1", "--compact"])
-    if p.returncode != 0:
+def get_label(text):
+    match = LOCATION_RE.search(text)
+    return match.group() if match else get_courier_prefix(text)
+
+
+def pickup_codes(text):
+    values = PICKUP_RE.findall(text.replace('－', '-'))
+    return [v for v in values if not re.fullmatch(r'(?:19|20)\d{2}-\d{1,2}-\d{1,2}', v)]
+
+
+CODE_NOTICE_RE = re.compile(r'(?:取件|取货|提货|自提)码\s*(?:为|是|[：:])?\s*[A-Za-z0-9]')
+DONE_RE = re.compile(r'已(?:由)?(?:本人|收件人|您|成功)?(?:取件|取货|提货|自提|签收)|(?:取件|取货|提货|签收)(?:已完成|成功)|尚未到站')
+
+
+def is_courier_message(text):
+    if not ACTION_RE.search(text) or DONE_RE.search(text):
         return False
-    return True
+    if CODE_NOTICE_RE.search(text) or pickup_codes(text):
+        return True
+    if re.search(r'怎么|如何|在哪|[吗呢？?]$', text):
+        return False
+    if not re.search(r'(?:取件|取货|提货|自提|送货上门|家门口)', text):
+        return bool(CONTEXT_RE.search(text) and get_courier_prefix(text))
+    return bool(CONTEXT_RE.search(text))
 
 
-def is_door_delivery(text: str) -> bool:
-    return any(kw in text for kw in DOOR_DELIVERY_KW)
-
-
-def is_courier_message(text: str) -> bool:
-    return any(kw in text for kw in TRIGGER_KW)
-
-
-def get_courier_prefix(text: str) -> Optional[str]:
-    m = COURIER_PREFIX_RE.search(text.strip())
-    return m.group(1).strip() if m else None
-
-
-def build_title(text: str) -> str:
-    location_match = LOCATION_RE.search(text)
-    loc = location_match.group(1) if location_match else get_courier_prefix(text)
-    if not loc:
+def build_title(text):
+    label = get_label(text)
+    if not label:
         return text.strip()
-
-    codes = PICKUP_RE.findall(text)
-
+    codes = pickup_codes(text)
     if codes:
-        return f"{loc}：{', '.join(codes)}"
-    if is_door_delivery(text):
-        return f"{loc}：家门口"
-    return text.strip()
+        detail = ', '.join(codes)
+    elif CODE_NOTICE_RE.search(text):
+        # Preserve codes outside the supported three-part format.
+        return text.strip()
+    elif DOOR_RE.search(text):
+        detail = '家门口'
+    else:
+        instruction = INSTRUCTION_RE.search(text)
+        method = instruction.group(1) if instruction else ''
+        ways = [name for name in ('手机号', '运单号') if name in method]
+        if ways:
+            detail = '/'.join(ways) + '取件'
+        elif '自提' in text:
+            detail = '自提取货'
+        elif '提货' in text:
+            detail = '提货'
+        elif '取货' in text:
+            detail = '取货'
+        else:
+            detail = '取件'
+    return f'{label}：{detail}'
 
 
-def create_reminder(title: str, list_name: str, notes: Optional[str]) -> dict:
-    cmd = ["/usr/local/bin/apple-reminders", "create", "--title", title, "--list", list_name, "--compact"]
-    if notes:
-        cmd.extend(["--notes", notes])
-    p = run_cmd(cmd)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip() or p.stdout.strip() or "创建失败")
+def apple(*args):
+    response = subprocess.run([*args, '--compact'], capture_output=True, text=True, timeout=25)
     try:
-        return json.loads(p.stdout)
-    except Exception:
-        return {"raw": p.stdout.strip()}
+        payload = json.loads(response.stdout)
+    except ValueError:
+        raise RuntimeError(response.stderr.strip() or '未收到有效的系统回执，请核实结果') from None
+    if not isinstance(payload, dict) or response.returncode or payload.get('ok') is not True:
+        error = payload.get('error') if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            error = error.get('message')
+        raise RuntimeError(error or response.stderr.strip() or '系统未确认操作成功')
+    return payload.get('data')
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="解析快递短信并创建提醒事项")
-    parser.add_argument("--text", help="直接传入短信文本")
-    parser.add_argument("--text-file", help="从文件读取短信文本")
-    parser.add_argument("--stdin", action="store_true", help="从剪贴板读取（默认行为）")
-    parser.add_argument("--list", default="快递", help="提醒事项列表名（默认：快递）")
-    parser.add_argument("--notes", action="store_true", help="在提醒事项备注中保存原文")
-    parser.add_argument("--json", action="store_true", help="JSON 格式输出")
+def get_clipboard():
+    data = apple('apple-clipboard', 'get')
+    if isinstance(data, dict):
+        data = data.get('text') or data.get('string')
+    return data if isinstance(data, str) else ''
+
+
+def create_reminder(title, list_name, notes):
+    args = ['apple-reminders', 'create', '--title', title, '--list', list_name]
+    if notes:
+        args.extend(['--notes', notes])
+    apple(*args)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='一条快递短信生成一个新提醒，默认读取剪贴板')
+    src = parser.add_mutually_exclusive_group()
+    src.add_argument('--text', help='短信正文')
+    src.add_argument('--text-file', help='UTF-8 文本文件')
+    src.add_argument('--stdin', action='store_true', help='从标准输入读取')
+    src.add_argument('--clipboard', action='store_true', help='从剪贴板读取')
+    parser.add_argument('--list', default='快递')
+    parser.add_argument('--notes', action='store_true', help='将短信原文存入备注')
+    parser.add_argument('--json', action='store_true')
+    parser.add_argument('--dry-run', action='store_true', help='仅预览，不创建提醒')
     args = parser.parse_args()
 
-    text = None
-    if args.text is not None:
-        text = args.text
-    elif args.text_file:
-        with open(args.text_file, "r", encoding="utf-8") as f:
-            text = f.read()
-    elif True:
-        text = get_clipboard()
+    def report(result, message):
+        print(json.dumps(result, ensure_ascii=False) if args.json else message)
 
-    if text is None or not text.strip():
-        msg = "没有获取到文本。请先复制短信到剪贴板。"
-        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if args.json else msg,
-              file=sys.stderr if not args.json else sys.stdout)
-        return 2
-
-    text = text.strip()
-
-    if not is_courier_message(text):
-        msg = "未识别为快递信息，已跳过。需要包含关键词：快递 / 取件码 / 家门口 / 取货"
-        print(json.dumps({"ok": False, "skipped": True, "error": msg}, ensure_ascii=False) if args.json else msg,
-              file=sys.stderr if not args.json else sys.stdout)
-        return 0
-
-    title = build_title(text)
-    location = LOCATION_RE.search(text)
-    codes = PICKUP_RE.findall(text)
-
-    if not ensure_list_exists(args.list):
-        msg = f"提醒事项列表「{args.list}」不存在。请先在提醒事项 App 中创建名为「{args.list}」的列表。"
-        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if args.json else msg,
-              file=sys.stderr if not args.json else sys.stdout)
-        return 3
-
-    notes = text if args.notes else None
     try:
-        result = create_reminder(title, args.list, notes)
-    except Exception as e:
-        msg = f"创建提醒失败: {e}"
-        print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False) if args.json else msg,
-              file=sys.stderr if not args.json else sys.stdout)
-        return 4
-
-    out = {
-        "ok": True,
-        "title": title,
-        "location": location.group(1) if location else None,
-        "codes": codes,
-        "list": args.list,
-    }
-    print(json.dumps(out, ensure_ascii=False) if args.json else f"✅ {title}")
+        if args.text is not None:
+            raw = args.text
+        elif args.text_file is not None:
+            raw = Path(args.text_file).read_text(encoding='utf-8-sig')
+        elif args.stdin:
+            raw = sys.stdin.read()
+        else:
+            raw = get_clipboard()
+        text = raw.strip()
+        if not text:
+            raise ValueError('没有收到短信正文')
+        if not is_courier_message(text):
+            report({'ok': False, 'skipped': True}, '已跳过')
+            return 0
+        title = build_title(text)
+        if not args.dry_run:
+            create_reminder(title, args.list, raw if args.notes else None)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        msg = '系统响应超时，请核实结果' if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+        report({'ok': False, 'error': msg}, msg)
+        return 1
+    match = LOCATION_RE.search(text)
+    report({'ok': True, 'created': not args.dry_run, 'title': title, 'list': args.list,
+            'location': match.group() if match else None, 'codes': pickup_codes(text)},
+           ('预览：' if args.dry_run else '已添加：') + title)
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == '__main__':
+    sys.exit(main())
